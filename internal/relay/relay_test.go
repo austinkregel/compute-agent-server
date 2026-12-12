@@ -1319,6 +1319,7 @@ func TestDockerDashboardEvent_AllEventTypes(t *testing.T) {
 func TestDashboardEvent_NonAdminDeniedPrivilegedEvents(t *testing.T) {
 	privileged := []string{
 		"shell_start", "start_shell", "shell_input", "shell_resize", "shell_close",
+		"shell_attach", "shell_detach", "shell_list",
 		"exec_request", "exec_cancel",
 		"file_get_request", "file_put_start", "file_put_chunk", "file_put_finish",
 		"file_delete_request", "file_chmod_request", "file_mkdir_request",

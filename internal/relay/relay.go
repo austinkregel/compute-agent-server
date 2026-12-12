@@ -31,7 +31,7 @@ func nowISO() string {
 // through here and must not be written to the log.
 func auditDetail(event string, data map[string]any) map[string]any {
 	out := map[string]any{}
-	for _, k := range []string{"path", "command", "sessionId", "requestId", "variant", "mode", "newPath"} {
+	for _, k := range []string{"path", "command", "session", "sessionId", "user", "requestId", "variant", "mode", "newPath"} {
 		if v, ok := data[k]; ok {
 			if s, isStr := v.(string); isStr && len(s) > 512 {
 				s = s[:512] + "…"
@@ -68,6 +68,8 @@ type Relay struct {
 	// Shell sessions: sessionID → shellSession
 	shellMu       sync.RWMutex
 	shellSessions map[string]*shellSession
+	// Lists of login terminals asked for: our requestID → who asked
+	shellLists map[string]shellListRequest
 
 	// Log tail sessions: sessionID → logTailSession
 	logMu       sync.RWMutex
@@ -100,6 +102,12 @@ type shellSession struct {
 	ClientID   string
 	DashConnID string // dashboard connection that owns this session
 	CreatedAt  time.Time
+
+	// Login is set for a login terminal. The agent keeps those going on their own, so a
+	// lost connection on either side only detaches them: the person who opened one, Owner,
+	// comes back to it with shell_attach.
+	Login bool
+	Owner string
 }
 
 type logTailSession struct {
@@ -203,6 +211,7 @@ func New(store *state.Store, log *logging.Logger, dash DashSender) *Relay {
 		log:            log,
 		dash:           dash,
 		shellSessions:  make(map[string]*shellSession),
+		shellLists:     make(map[string]shellListRequest),
 		logSessions:    make(map[string]*logTailSession),
 		fileOps:        make(map[string]*fileOp),
 		pendingResults: make(map[string]chan adminResult),
@@ -303,6 +312,12 @@ func (r *Relay) HandleDashboardEvent(dc *ws.DashboardConn, msg *ws.Message) {
 	// Shell
 	case "shell_start", "start_shell":
 		r.handleShellStart(dc, data)
+	case "shell_attach":
+		r.handleShellAttach(dc, data)
+	case "shell_detach":
+		r.handleShellDetach(dc, data)
+	case "shell_list":
+		r.handleShellList(dc, data)
 	case "shell_input":
 		r.handleShellInput(dc, data)
 	case "shell_resize":
@@ -380,6 +395,10 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 
 	switch msg.Event {
 	// Shell
+	case "shell_attached":
+		r.handleShellAttached(clientID, data)
+	case "shell_list_result":
+		r.handleShellListResult(clientID, data)
 	case "shell_output":
 		r.handleShellOutput(clientID, data)
 	case "shell_closed":
@@ -587,9 +606,18 @@ func (r *Relay) CleanupDashboard(dc *ws.DashboardConn) {
 		if sess.DashConnID == connID {
 			// Disconnect-driven cleanup, not a user instruction: attributed to
 			// the control plane rather than to the departed user.
-			ws.SendSignedCommand(r.store, sess.ClientID, "shell_close",
+			event := "shell_close"
+			if sess.Login {
+				event = "shell_detach"
+			}
+			ws.SendSignedCommand(r.store, sess.ClientID, event,
 				map[string]any{"session": sessionID}, r.log)
 			delete(r.shellSessions, sessionID)
+		}
+	}
+	for requestID, list := range r.shellLists {
+		if list.DashConnID == connID {
+			delete(r.shellLists, requestID)
 		}
 	}
 	r.shellMu.Unlock()
@@ -641,6 +669,24 @@ func (r *Relay) handleShellStart(dc *ws.DashboardConn, data map[string]any) {
 		return
 	}
 
+	// With a user, a terminal on the machine's own login program for that account. An agent
+	// that doesn't know of those would ignore the name and open its own shell, as root.
+	user := str(data, "user")
+	if _, named := data["user"]; named {
+		refusal := ""
+		if user == "" {
+			refusal = "user must be the name of an account"
+		} else if login, ok := r.capability(clientID, "login"); !ok {
+			refusal = "this machine's agent has not reported login terminals; it may need an update"
+		} else if login.State != "enabled" {
+			refusal = login.Detail
+		}
+		if refusal != "" {
+			r.dash.SendTo(dc.ID, "shell_error", map[string]any{"message": refusal, "clientId": clientID})
+			return
+		}
+	}
+
 	sessionID := uuid.NewString()
 
 	r.shellMu.Lock()
@@ -648,16 +694,177 @@ func (r *Relay) handleShellStart(dc *ws.DashboardConn, data map[string]any) {
 		ClientID:   clientID,
 		DashConnID: dc.ID,
 		CreatedAt:  time.Now(),
+		Login:      user != "",
+		Owner:      actorOf(dc),
 	}
 	r.shellMu.Unlock()
 
-	r.sendAs(dc, clientID, "shell_start",
-		map[string]any{"session": sessionID})
+	start := map[string]any{"session": sessionID}
+	started := map[string]any{"session": sessionID, "clientId": clientID}
+	if user != "" {
+		start["user"] = user
+		started["user"] = user
+	}
+	r.sendAs(dc, clientID, "shell_start", start)
+	r.dash.SendTo(dc.ID, "shell_started", started)
+}
 
-	r.dash.SendTo(dc.ID, "shell_started", map[string]any{
-		"session":  sessionID,
-		"clientId": clientID,
+// capability returns what an agent last reported about one of its capabilities.
+func (r *Relay) capability(clientID, name string) (state.CapabilityInfo, bool) {
+	entry := r.store.GetClient(clientID)
+	if entry == nil {
+		return state.CapabilityInfo{}, false
+	}
+	entry.Mu.Lock()
+	defer entry.Mu.Unlock()
+	info, ok := entry.Capabilities[name]
+	return info, ok
+}
+
+// handleShellAttach goes on with a login terminal after a lost connection, or on another
+// dashboard connection of the same person. This server may have been restarted since and
+// know nothing of it: the agent does, and has the last word on whose it is.
+func (r *Relay) handleShellAttach(dc *ws.DashboardConn, data map[string]any) {
+	clientID, sessionID := str(data, "clientId"), str(data, "session")
+	refuse := func(message string) {
+		r.dash.SendTo(dc.ID, "shell_error", map[string]any{"message": message, "clientId": clientID, "session": sessionID})
+	}
+	if clientID == "" || sessionID == "" {
+		refuse("clientId and session required")
+		return
+	}
+	if !r.store.HasClient(clientID) {
+		refuse("Client offline")
+		return
+	}
+	owner := actorOf(dc)
+
+	r.shellMu.Lock()
+	old, known := r.shellSessions[sessionID]
+	if known && (!old.Login || old.Owner != owner || old.ClientID != clientID) {
+		r.shellMu.Unlock()
+		refuse("Invalid session")
+		return
+	}
+	r.shellSessions[sessionID] = &shellSession{
+		ClientID:   clientID,
+		DashConnID: dc.ID,
+		CreatedAt:  time.Now(),
+		Login:      true,
+		Owner:      owner,
+	}
+	r.shellMu.Unlock()
+
+	if known && old.DashConnID != dc.ID {
+		r.sendDetached(old.DashConnID, clientID, sessionID, "opened elsewhere")
+	}
+	offset, _ := data["offset"].(float64)
+	r.sendAs(dc, clientID, "shell_attach",
+		map[string]any{"session": sessionID, "offset": int64(offset)})
+}
+
+func (r *Relay) handleShellDetach(dc *ws.DashboardConn, data map[string]any) {
+	sessionID := str(data, "session")
+	r.shellMu.Lock()
+	sess, ok := r.shellSessions[sessionID]
+	ok = ok && sess.Login && sess.DashConnID == dc.ID
+	if ok {
+		delete(r.shellSessions, sessionID)
+	}
+	r.shellMu.Unlock()
+	if !ok {
+		return
+	}
+	r.sendAs(dc, sess.ClientID, "shell_detach", map[string]any{"session": sessionID})
+	r.sendDetached(dc.ID, sess.ClientID, sessionID, "detached")
+}
+
+func (r *Relay) sendDetached(connID, clientID, sessionID, reason string) {
+	r.dash.SendTo(connID, "shell_detached", map[string]any{
+		"clientId": clientID, "session": sessionID, "reason": reason,
 	})
+}
+
+// DetachTerminals is called when an agent's connection begins or ends. The agent has let go
+// of its login terminals then, and waits to be asked for each again.
+func (r *Relay) DetachTerminals(clientID string) {
+	detached := map[string]string{} // sessionID → connID
+	r.shellMu.Lock()
+	for sessionID, sess := range r.shellSessions {
+		if sess.Login && sess.ClientID == clientID {
+			detached[sessionID] = sess.DashConnID
+			delete(r.shellSessions, sessionID)
+		}
+	}
+	r.shellMu.Unlock()
+	for sessionID, connID := range detached {
+		r.sendDetached(connID, clientID, sessionID, "the agent's connection was lost")
+	}
+}
+
+// agentSession returns a session that is on this agent.
+func (r *Relay) agentSession(clientID, sessionID string) (*shellSession, bool) {
+	r.shellMu.RLock()
+	defer r.shellMu.RUnlock()
+	sess, ok := r.shellSessions[sessionID]
+	return sess, ok && sess.ClientID == clientID
+}
+
+func (r *Relay) handleShellAttached(clientID string, data map[string]any) {
+	sessionID := str(data, "session")
+	sess, ok := r.agentSession(clientID, sessionID)
+	if !ok {
+		return
+	}
+	r.dash.SendTo(sess.DashConnID, "shell_attached", map[string]any{
+		"clientId": clientID,
+		"session":  sessionID,
+		"user":     data["user"],
+		"offset":   data["offset"],
+	})
+}
+
+// shellListRequest remembers who asked an agent for their login terminals.
+type shellListRequest struct {
+	ClientID   string
+	DashConnID string
+	RequestID  string // the dashboard's own name for the request
+}
+
+func (r *Relay) handleShellList(dc *ws.DashboardConn, data map[string]any) {
+	clientID, theirs := str(data, "clientId"), str(data, "requestId")
+	if !r.store.HasClient(clientID) {
+		r.dash.SendTo(dc.ID, "shell_list_result", map[string]any{
+			"clientId": clientID, "requestId": theirs, "error": "Client offline",
+		})
+		return
+	}
+	requestID := uuid.NewString()
+	r.shellMu.Lock()
+	r.shellLists[requestID] = shellListRequest{ClientID: clientID, DashConnID: dc.ID, RequestID: theirs}
+	r.shellMu.Unlock()
+	r.sendAs(dc, clientID, "shell_list", map[string]any{"requestId": requestID})
+}
+
+func (r *Relay) handleShellListResult(clientID string, data map[string]any) {
+	requestID := str(data, "requestId")
+	r.shellMu.Lock()
+	list, ok := r.shellLists[requestID]
+	ok = ok && list.ClientID == clientID
+	if ok {
+		delete(r.shellLists, requestID)
+	}
+	r.shellMu.Unlock()
+	if !ok {
+		return
+	}
+	result := map[string]any{"clientId": clientID, "requestId": list.RequestID}
+	for _, key := range []string{"terminals", "error"} {
+		if value, ok := data[key]; ok {
+			result[key] = value
+		}
+	}
+	r.dash.SendTo(list.DashConnID, "shell_list_result", result)
 }
 
 func (r *Relay) handleShellInput(dc *ws.DashboardConn, data map[string]any) {
@@ -717,11 +924,15 @@ func (r *Relay) handleShellOutput(clientID string, data map[string]any) {
 		return
 	}
 
-	r.dash.SendTo(sess.DashConnID, "shell_output", map[string]any{
+	output := map[string]any{
 		"clientId": clientID,
 		"session":  sessionID,
 		"data":     data["data"],
-	})
+	}
+	if sess.Login {
+		output["offset"] = data["offset"]
+	}
+	r.dash.SendTo(sess.DashConnID, "shell_output", output)
 }
 
 func (r *Relay) handleShellClosed(clientID string, data map[string]any) {
