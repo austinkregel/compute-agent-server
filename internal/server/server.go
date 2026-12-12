@@ -131,6 +131,8 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 
 	// Wire agent callbacks
 	s.agents.OnConnect = func(clientID string) {
+		// Also when this connection took the place of one that never closed.
+		s.relayer.DetachTerminals(clientID)
 		s.dashboard.BroadcastClientList()
 		// Push the canonical command allowlist to the freshly-connected agent.
 		ws.SendSignedCommand(store, clientID, "exec_allowlist",
@@ -143,6 +145,7 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 	s.agents.SetReadTimeout(time.Duration(s.cfg.PongTimeoutSec*3) * time.Second)
 
 	s.agents.OnDisconnect = func(clientID string) {
+		s.relayer.DetachTerminals(clientID)
 		s.dashboard.BroadcastClientList()
 	}
 	s.agents.OnMetadataChanged = func(clientID string) {
