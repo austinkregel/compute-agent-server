@@ -821,6 +821,7 @@ func (r *Relay) handleShellAttached(clientID string, data map[string]any) {
 		"session":  sessionID,
 		"user":     data["user"],
 		"offset":   data["offset"],
+		"end":      data["end"],
 	})
 }
 
