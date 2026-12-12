@@ -196,9 +196,9 @@ func TestTerminal_Attach(t *testing.T) {
 		if event != "shell_attach" || data["session"] != "s1" || data["offset"] != 7e10 || data["_actor"] != "ada-sub" {
 			t.Fatalf("the agent got %s %v", event, data)
 		}
-		r.HandleAgentEvent("node-1", makeMsg("shell_attached", map[string]any{"session": "s1", "user": "ada", "offset": 5}))
+		r.HandleAgentEvent("node-1", makeMsg("shell_attached", map[string]any{"session": "s1", "user": "ada", "offset": 5, "end": 6}))
 		r.HandleAgentEvent("node-1", makeMsg("shell_output", map[string]any{"session": "s1", "data": "hi", "offset": 7}))
-		if got := md.findSent("dash-9", "shell_attached"); got == nil || got.Data["user"] != "ada" || got.Data["offset"] != 5.0 {
+		if got := md.findSent("dash-9", "shell_attached"); got == nil || got.Data["user"] != "ada" || got.Data["offset"] != 5.0 || got.Data["end"] != 6.0 {
 			t.Errorf("attached = %+v", got)
 		}
 		if got := md.findSent("dash-9", "shell_output"); got == nil || got.Data["data"] != "hi" || got.Data["offset"] != 7.0 {
