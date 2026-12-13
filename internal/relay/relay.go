@@ -120,7 +120,7 @@ type logTailSession struct {
 type fileOp struct {
 	ClientID   string
 	DashConnID string
-	Type       string // list, get, put, delete, chmod, mkdir, rename
+	Type       string // list, get, put, patch, delete, chmod, mkdir, rename
 	RequestID  string
 	StartedAt  time.Time
 	LastSeenAt time.Time
@@ -342,6 +342,10 @@ func (r *Relay) HandleDashboardEvent(dc *ws.DashboardConn, msg *ws.Message) {
 		r.handleFilePutChunk(dc, data)
 	case "file_put_finish":
 		r.handleFilePutFinish(dc, data)
+	case "file_patch_start":
+		r.handleFilePatchStart(dc, data)
+	case "file_patch_chunk", "file_patch_finish":
+		r.handleFilePatchNext(dc, msg.Event, data)
 	case "file_delete_request":
 		r.handleFileDeleteRequest(dc, data)
 	case "file_chmod_request":
@@ -421,6 +425,8 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 		r.handleFileGetResult(clientID, data)
 	case "file_put_result":
 		r.handleFilePutResult(clientID, data)
+	case "file_patch_ready", "file_patch_result":
+		r.handleFilePatchAnswer(clientID, msg.Event, data)
 	case "file_delete_result":
 		r.handleFileDeleteResult(clientID, data)
 	case "file_chmod_result":
