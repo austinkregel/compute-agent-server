@@ -120,7 +120,7 @@ type logTailSession struct {
 type fileOp struct {
 	ClientID   string
 	DashConnID string
-	Type       string // get, put, delete, chmod, mkdir, rename
+	Type       string // list, get, put, delete, chmod, mkdir, rename
 	RequestID  string
 	StartedAt  time.Time
 	LastSeenAt time.Time
@@ -332,6 +332,8 @@ func (r *Relay) HandleDashboardEvent(dc *ws.DashboardConn, msg *ws.Message) {
 		r.handleLogTailStop(dc, data)
 
 	// File ops
+	case "dir_list_request":
+		r.handleDirListRequest(dc, data)
 	case "file_get_request":
 		r.handleFileGetRequest(dc, data)
 	case "file_put_start":
@@ -411,6 +413,8 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 		r.handleLogTailClosed(clientID, data)
 
 	// File ops
+	case "dir_list_response":
+		r.handleDirListResponse(clientID, data)
 	case "file_get_chunk":
 		r.handleFileGetChunk(clientID, data)
 	case "file_get_result":
@@ -1095,6 +1099,67 @@ func (r *Relay) handleFilePutStart(dc *ws.DashboardConn, data map[string]any) {
 		"requestId": reqID,
 		"path":      data["path"],
 	})
+}
+
+// handleDirListRequest asks the agent what is in one of its own directories. The
+// answer goes to the dashboard connection that asked, and to no other: names of
+// files are as much the machine's business as what is in them.
+//
+// Agents can also list directories of other hosts, over SSH or SMB. Only what is
+// needed for a local listing is passed on, so that can't be asked for here.
+func (r *Relay) handleDirListRequest(dc *ws.DashboardConn, data map[string]any) {
+	clientID := str(data, "clientId")
+	if clientID == "" || !r.store.HasClient(clientID) {
+		r.dash.SendTo(dc.ID, "dir_list_response", map[string]any{
+			"error": "client offline", "clientId": clientID, "entries": []any{},
+			"requestId": str(data, "requestId"), "path": data["path"],
+		})
+		return
+	}
+
+	reqID := str(data, "requestId")
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+
+	now := time.Now()
+	r.fileMu.Lock()
+	r.fileOps[reqID] = &fileOp{
+		ClientID:   clientID,
+		DashConnID: dc.ID,
+		Type:       "list",
+		RequestID:  reqID,
+		StartedAt:  now,
+		LastSeenAt: now,
+	}
+	r.fileMu.Unlock()
+
+	r.sendAs(dc, clientID, "dir_list_request", map[string]any{
+		"requestId": reqID, "mode": "local", "path": data["path"],
+	})
+
+	r.dash.SendTo(dc.ID, "dir_list_dispatched", map[string]any{
+		"clientId":  clientID,
+		"requestId": reqID,
+		"path":      data["path"],
+		"mode":      "local",
+	})
+}
+
+func (r *Relay) handleDirListResponse(clientID string, data map[string]any) {
+	reqID := str(data, "requestId")
+	r.fileMu.Lock()
+	op, ok := r.fileOps[reqID]
+	ok = ok && op.Type == "list" && op.ClientID == clientID
+	if ok {
+		delete(r.fileOps, reqID)
+	}
+	r.fileMu.Unlock()
+	if !ok {
+		r.log.Warn("dir_list_response dropped: no pending op", "requestId", reqID, "clientId", clientID)
+		return
+	}
+	r.dash.SendTo(op.DashConnID, "dir_list_response", mergeClientID(clientID, data))
 }
 
 // handleFileGetRequest forwards a read request to the agent and registers the
