@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -450,6 +451,69 @@ func TestFilePutResult_RoutedToOwner(t *testing.T) {
 	r.fileMu.RUnlock()
 	if count != 0 {
 		t.Errorf("file ops = %d after final result, want 0", count)
+	}
+}
+
+// An upload belongs to the connection and the machine it was started with.
+func TestFilePut_OnlyWhoStartedItGoesOn(t *testing.T) {
+	r, md, store := testRelay(t)
+	next := connectAgent(t, store, "node-1", nil)
+	connectAgent(t, store, "node-2", nil)
+	mine, other := person("ada-sub", "dash-1"), person("bob-sub", "dash-2")
+	start := makeMsg("file_put_start", map[string]any{"clientId": "node-1", "requestId": "u1", "path": "/tmp/x", "size": 3})
+	content := makeMsg("file_put_chunk", map[string]any{"clientId": "node-2", "requestId": "u1", "offset": 0, "data": "YWJj"})
+	finish := makeMsg("file_put_finish", map[string]any{"requestId": "u1"})
+
+	r.HandleDashboardEvent(mine, start)
+	if event, _ := next(); event != "file_put_start" {
+		t.Fatalf("the agent got %q", event)
+	}
+	theirs := makeMsg("file_put_chunk", map[string]any{"clientId": "node-1", "requestId": "u1", "offset": 0, "data": "eHl6"})
+	for _, msg := range []*ws.Message{start, theirs, finish} {
+		r.HandleDashboardEvent(other, msg)
+	}
+	if sent := md.findSent("dash-2", "file_put_result"); sent == nil || sent.Data["ok"] != false || sent.Data["requestId"] != "u1" {
+		t.Errorf("who didn't start it was told %+v", sent)
+	}
+	if sent := md.findSent("dash-1", "file_put_result"); sent != nil {
+		t.Errorf("who started it was told %+v", sent)
+	}
+
+	// The machine is the one it was started on, whatever the message says. Had anything of
+	// the other connection been passed on, the agent would have it first.
+	r.HandleDashboardEvent(mine, content)
+	if event, data := next(); event != "file_put_chunk" || data["data"] != "YWJj" {
+		t.Errorf("the agent got %s %v", event, data)
+	}
+	r.HandleDashboardEvent(mine, finish)
+	if event, data := next(); event != "file_put_finish" || data["requestId"] != "u1" {
+		t.Errorf("the agent got %s %v", event, data)
+	}
+	done := makeMsg("file_put_result", map[string]any{"requestId": "u1", "ok": true, "version": "v2"})
+	r.HandleAgentEvent("node-2", done)
+	if sent := md.findSent("dash-1", "file_put_result"); sent != nil {
+		t.Errorf("another machine answered: %+v", sent)
+	}
+	r.HandleAgentEvent("node-1", done)
+	if sent := md.findSent("dash-1", "file_put_result"); sent == nil || sent.Data["version"] != "v2" {
+		t.Errorf("who started it was told %+v", sent)
+	}
+	if len(r.fileOps) != 0 {
+		t.Errorf("file ops = %d, want 0", len(r.fileOps))
+	}
+}
+
+func TestFilePut_SaysWhenTheMachineWentAway(t *testing.T) {
+	r, md, store := testRelay(t)
+	store.AddClient("node-1", nil) // known, but not connected
+	dc := person("ada-sub", "dash-1")
+	r.HandleDashboardEvent(dc, makeMsg("file_put_start", map[string]any{"clientId": "node-1", "requestId": "u1", "path": "/tmp/x"}))
+	r.HandleDashboardEvent(dc, makeMsg("file_put_chunk", map[string]any{"requestId": "u1", "offset": 0, "data": "YWJj"}))
+	if sent := md.findSent("dash-1", "file_put_result"); sent == nil || sent.Data["errorCode"] != "offline" {
+		t.Errorf("told %+v", sent)
+	}
+	if len(r.fileOps) != 0 {
+		t.Errorf("file ops = %d, want 0", len(r.fileOps))
 	}
 }
 
@@ -1527,5 +1591,61 @@ func TestDashboardEvent_AuditDoesNotRecordPayloadBodies(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "/tmp/x") {
 		t.Error("audit trail should still record the path acted upon")
+	}
+}
+
+func TestDashboardEvent_AuditCountsKeystrokes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	al, err := audit.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _, store := testRelay(t)
+	r.SetAudit(al)
+	store.AddClient("node-1", nil)
+	dc := person("ada-sub", "dash-1")
+	type sent struct {
+		event string
+		field string
+		times int
+	}
+	for _, s := range []sent{
+		{"shell_attach", "session", 2}, {"shell_input", "session", 50}, {"shell_resize", "session", 5},
+		{"file_put_chunk", "requestId", 7}, {"file_patch_chunk", "requestId", 9}, {"shell_close", "session", 1},
+	} {
+		for range s.times {
+			r.HandleDashboardEvent(dc, makeMsg(s.event, map[string]any{"clientId": "node-1", s.field: "it"}))
+		}
+	}
+	if err := al.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := audit.Read(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, total := map[string]int{}, map[string]float64{}
+	for _, e := range events {
+		if e.Type != audit.TypePrivilegedEvent {
+			continue
+		}
+		records[e.Action]++
+		if count, ok := e.Detail["count"].(float64); ok {
+			total[e.Action] += count
+		} else {
+			total[e.Action]++
+		}
+		if e.Actor != "ada-sub" || e.ClientID != "node-1" || (e.Detail["session"] != "it" && e.Detail["requestId"] != "it") {
+			t.Errorf("the record doesn't say who did what: %+v", e)
+		}
+	}
+	want := map[string]int{
+		"shell_attach": 2, "shell_input": 2, "shell_resize": 2, "file_put_chunk": 2, "file_patch_chunk": 2, "shell_close": 1,
+	}
+	if !maps.Equal(records, want) {
+		t.Errorf("records = %v, want %v", records, want)
+	}
+	if total["shell_input"] != 50 || total["shell_resize"] != 5 || total["file_put_chunk"] != 7 || total["file_patch_chunk"] != 9 {
+		t.Errorf("accounted for %v", total)
 	}
 }

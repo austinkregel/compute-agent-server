@@ -233,6 +233,13 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 // Run starts the server and blocks until the context is cancelled.
 // It handles TLS if certs are present, otherwise runs plain HTTP.
 func (s *Server) Run(ctx context.Context) error {
+	// Some events are still being counted then, and get recorded.
+	defer func() {
+		if err := s.audit.Close(); err != nil {
+			s.log.Error("closing the audit log failed", "error", err)
+		}
+	}()
+
 	addr := fmt.Sprintf(":%d", s.cfg.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -315,3 +315,62 @@ func TestEmitAccess_NotThrottled(t *testing.T) {
 		t.Errorf("recorded %d privileged events, want all 50", privileged)
 	}
 }
+
+// Keys typed into a terminal must not bury the log, nor may any of them go unaccounted for.
+func TestEmitRepeated_CountsWhatFollows(t *testing.T) {
+	l, path := tempLog(t)
+	l.repeatWindow = 200 * time.Millisecond
+	key := Event{
+		Type: TypePrivilegedEvent, Actor: "alice", ClientID: "node-1", Action: "shell_input",
+		Detail: map[string]any{"session": "s1"},
+	}
+	for range 100 {
+		l.EmitRepeated(key, "s1")
+	}
+	l.EmitRepeated(key, "s2") // another terminal
+	events, _ := Read(path, 0)
+	if len(events) != 3 || events[0].Type != TypeFirstSeen || events[1].Action != "shell_input" || events[1].Detail["count"] != nil {
+		t.Fatalf("at first: %+v", events)
+	}
+
+	// Nothing else has to happen for the rest to be recorded.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(events) < 4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		events, _ = Read(path, 0)
+	}
+	last := events[len(events)-1]
+	if len(events) != 4 || last.Detail["count"] != 99.0 || last.Detail["session"] != "s1" || last.Actor != "alice" || last.ClientID != "node-1" {
+		t.Fatalf("after a while: %+v", events)
+	}
+
+	// A quiet stream is forgotten, and the next event is a first one again.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		l.mu.Lock()
+		left := len(l.repeated)
+		l.mu.Unlock()
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d streams are still there", left)
+		}
+	}
+	l.EmitRepeated(key, "s1")
+	l.EmitRepeated(key, "s1")
+	if events, _ = Read(path, 0); len(events) != 5 || events[4].Detail["count"] != nil {
+		t.Fatalf("after a break: %+v", events)
+	}
+
+	// What is still being counted is recorded before the log closes.
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, _ = Read(path, 0)
+	if len(events) != 6 || events[5].Detail["count"] != 1.0 {
+		t.Fatalf("at the end: %+v", events)
+	}
+	if res := Verify(events); !res.Valid {
+		t.Errorf("counting broke the chain: %+v", res)
+	}
+}
