@@ -251,6 +251,16 @@ var unprivilegedDashboardEvents = map[string]bool{
 	"swarm_stack_list_request":   true,
 }
 
+// repeatedDashboardEvents come once per keystroke or per part of a file. The audit log
+// counts them instead of having a record for each. The value is the field that names what
+// they belong to. The events that open and end it are recorded one by one.
+var repeatedDashboardEvents = map[string]string{
+	"shell_input":      "session",
+	"shell_resize":     "session",
+	"file_put_chunk":   "requestId",
+	"file_patch_chunk": "requestId",
+}
+
 // authorizeDashboardEvent reports whether dc may send this event, emitting an
 // error back to the dashboard and an audit line when it may not.
 func (r *Relay) authorizeDashboardEvent(dc *ws.DashboardConn, event string, data map[string]any) bool {
@@ -265,7 +275,7 @@ func (r *Relay) authorizeDashboardEvent(dc *ws.DashboardConn, event string, data
 		// Only privileged events are recorded; read-only inventory polling
 		// would swamp the log.
 		if r.audit != nil && !unprivilegedDashboardEvents[event] {
-			r.audit.EmitAccess(audit.Event{
+			record := audit.Event{
 				Type:      audit.TypePrivilegedEvent,
 				Outcome:   audit.OutcomeAllow,
 				Actor:     sub,
@@ -274,7 +284,12 @@ func (r *Relay) authorizeDashboardEvent(dc *ws.DashboardConn, event string, data
 				ClientID:  clientID,
 				Action:    event,
 				Detail:    auditDetail(event, data),
-			})
+			}
+			if belongsTo, repeated := repeatedDashboardEvents[event]; repeated {
+				r.audit.EmitRepeated(record, str(data, belongsTo))
+			} else {
+				r.audit.EmitAccess(record)
+			}
 		}
 		return true
 	}
@@ -338,10 +353,8 @@ func (r *Relay) HandleDashboardEvent(dc *ws.DashboardConn, msg *ws.Message) {
 		r.handleFileGetRequest(dc, data)
 	case "file_put_start":
 		r.handleFilePutStart(dc, data)
-	case "file_put_chunk":
-		r.handleFilePutChunk(dc, data)
-	case "file_put_finish":
-		r.handleFilePutFinish(dc, data)
+	case "file_put_chunk", "file_put_finish":
+		r.handleFilePutNext(dc, msg.Event, data)
 	case "file_patch_start":
 		r.handleFilePatchStart(dc, data)
 	case "file_patch_chunk", "file_patch_finish":
@@ -1086,15 +1099,25 @@ func (r *Relay) handleFilePutStart(dc *ws.DashboardConn, data map[string]any) {
 
 	now := time.Now()
 	r.fileMu.Lock()
-	r.fileOps[reqID] = &fileOp{
-		ClientID:   clientID,
-		DashConnID: dc.ID,
-		Type:       "put",
-		RequestID:  reqID,
-		StartedAt:  now,
-		LastSeenAt: now,
+	_, exists := r.fileOps[reqID]
+	if !exists {
+		r.fileOps[reqID] = &fileOp{
+			ClientID:   clientID,
+			DashConnID: dc.ID,
+			Type:       "put",
+			RequestID:  reqID,
+			StartedAt:  now,
+			LastSeenAt: now,
+		}
 	}
 	r.fileMu.Unlock()
+	if exists {
+		r.dash.SendTo(dc.ID, "file_put_result", map[string]any{
+			"ok": false, "error": "this requestId is in use", "errorCode": "invalid",
+			"clientId": clientID, "requestId": reqID, "path": data["path"],
+		})
+		return
+	}
 
 	payload := copyMap(data)
 	payload["requestId"] = reqID
@@ -1247,41 +1270,47 @@ func (r *Relay) handleFileGetResult(clientID string, data map[string]any) {
 	}
 }
 
-func (r *Relay) handleFilePutChunk(dc *ws.DashboardConn, data map[string]any) {
-	clientID := str(data, "clientId")
+// handleFilePutNext passes on the content of an upload, and that it is complete. Both only go to
+// the machine that the upload was started on, and only from who started it.
+func (r *Relay) handleFilePutNext(dc *ws.DashboardConn, event string, data map[string]any) {
 	reqID := str(data, "requestId")
+	fail := func(clientID, code, reason string) {
+		r.dash.SendTo(dc.ID, "file_put_result", map[string]any{
+			"ok": false, "error": reason, "errorCode": code, "clientId": clientID, "requestId": reqID,
+		})
+	}
+	finish := event == "file_put_finish"
 
 	r.fileMu.Lock()
 	op, ok := r.fileOps[reqID]
+	ok = ok && op.Type == "put" && op.DashConnID == dc.ID
+	var clientID string
 	if ok {
+		clientID = op.ClientID
 		op.LastSeenAt = time.Now()
+		// The next file_put_result (the final frame) is then treated as terminal and
+		// retires the op.
+		op.Finishing = op.Finishing || finish
 	}
 	r.fileMu.Unlock()
 	if !ok {
+		// Content can still be on its way after a failure, which was told then.
+		if finish {
+			fail(str(data, "clientId"), "invalid", "no upload in progress for this request")
+		}
 		return
 	}
 
-	r.sendAs(dc, clientID, "file_put_chunk",
-		map[string]any{"requestId": reqID, "offset": data["offset"], "data": data["data"]})
-
-	_ = op // used above
-}
-
-func (r *Relay) handleFilePutFinish(dc *ws.DashboardConn, data map[string]any) {
-	clientID := str(data, "clientId")
-	reqID := str(data, "requestId")
-
-	// Mark the op as finishing so the next file_put_result (the final frame)
-	// is treated as terminal and retires the op.
-	r.fileMu.Lock()
-	if op, ok := r.fileOps[reqID]; ok {
-		op.Finishing = true
-		op.LastSeenAt = time.Now()
+	payload := map[string]any{"requestId": reqID}
+	if finish {
+		payload["checksum"] = data["checksum"]
+	} else {
+		payload["offset"], payload["data"] = data["offset"], data["data"]
 	}
-	r.fileMu.Unlock()
-
-	r.sendAs(dc, clientID, "file_put_finish",
-		map[string]any{"requestId": reqID, "checksum": data["checksum"]})
+	if !r.sendAs(dc, clientID, event, payload) {
+		r.endFileOp(reqID)
+		fail(clientID, "offline", "the connection to the machine's agent was lost")
+	}
 }
 
 func (r *Relay) handleFilePutResult(clientID string, data map[string]any) {
@@ -1293,6 +1322,7 @@ func (r *Relay) handleFilePutResult(clientID string, data map[string]any) {
 	terminal := !boolVal(data, "ok")
 	r.fileMu.Lock()
 	op, ok := r.fileOps[reqID]
+	ok = ok && op.Type == "put" && op.ClientID == clientID
 	if ok {
 		if op.Finishing {
 			terminal = true

@@ -113,6 +113,17 @@ type Logger struct {
 
 	// now is overridable so throttling can be tested without sleeping.
 	now func() time.Time
+
+	// repeated holds the streams of EmitRepeated that had an event within repeatWindow.
+	repeated     map[string]*repeatState
+	repeatWindow time.Duration
+}
+
+// repeatState is what came of a stream since its last record.
+type repeatState struct {
+	last  Event
+	count int
+	timer *time.Timer
 }
 
 type throttleState struct {
@@ -138,6 +149,9 @@ func Open(path string) (*Logger, error) {
 		seen:     make(map[string]bool),
 		throttle: make(map[string]*throttleState),
 		now:      time.Now,
+
+		repeated:     make(map[string]*repeatState),
+		repeatWindow: ThrottleWindow,
 	}
 
 	// Recover chain state and the first-seen set by replaying the existing log.
@@ -175,6 +189,11 @@ func (l *Logger) SetOnEvent(fn func(Event)) {
 func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	for stream, st := range l.repeated {
+		st.timer.Stop()
+		l.emitCount(st)
+		delete(l.repeated, stream)
+	}
 	if l.f == nil {
 		return nil
 	}
@@ -220,7 +239,10 @@ func (l *Logger) emitLocked(e Event) Event {
 func (l *Logger) EmitAccess(e Event) Event {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.emitAccessLocked(e)
+}
 
+func (l *Logger) emitAccessLocked(e Event) Event {
 	if key := seenKey(e.Actor, e.Remote, e.ClientID); key != "" && !l.seen[key] {
 		l.seen[key] = true
 		l.emitLocked(Event{
@@ -237,13 +259,66 @@ func (l *Logger) EmitAccess(e Event) Event {
 	return l.emitLocked(e)
 }
 
+// EmitRepeated records an access event that is one of many of the same kind, such
+// as the keys typed into one terminal. A record for each would bury the rest of the
+// log. The first of a stream is recorded at once, like with EmitAccess. Those that
+// follow are counted, and recorded together at the end of each ThrottleWindow, with
+// their number as "count". So every event is accounted for, no later than a window
+// after it, without waiting for another one to come.
+//
+// stream names what the event belongs to, beside its actor, client and action.
+func (l *Logger) EmitRepeated(e Event, stream string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := strings.Join([]string{e.Type, e.Actor, e.Remote, e.ClientID, e.Action, stream}, "\x00")
+	if st, ok := l.repeated[key]; ok {
+		st.last = e
+		st.count++
+		return
+	}
+	l.emitAccessLocked(e)
+	st := &repeatState{}
+	st.timer = time.AfterFunc(l.repeatWindow, func() { l.endWindow(key, st) })
+	l.repeated[key] = st
+}
+
+// endWindow records what came of a stream, and forgets the stream if that was nothing.
+func (l *Logger) endWindow(key string, st *repeatState) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.repeated[key] != st {
+		return
+	}
+	if st.count == 0 {
+		delete(l.repeated, key)
+		return
+	}
+	l.emitCount(st)
+	st.timer.Reset(l.repeatWindow)
+}
+
+func (l *Logger) emitCount(st *repeatState) {
+	if st.count == 0 {
+		return
+	}
+	e := st.last
+	detail := map[string]any{"count": st.count}
+	for k, v := range e.Detail {
+		detail[k] = v
+	}
+	e.Detail = detail
+	st.count = 0
+	l.emitLocked(e)
+}
+
 // EmitThrottled records an event unless an identical (type, actor, network) key
 // was already recorded within ThrottleWindow, in which case it is counted and
 // dropped. The next admitted event for that key carries the suppressed count,
 // so the log stays honest about what it did not write.
 //
 // Use this for anything reachable without credentials. Authenticated and
-// privileged events go through Emit or EmitAccess and are never dropped.
+// privileged events go through Emit, EmitAccess or EmitRepeated, which account
+// for every one of them.
 func (l *Logger) EmitThrottled(e Event) (Event, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

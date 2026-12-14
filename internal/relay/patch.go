@@ -62,7 +62,7 @@ func (r *Relay) handleFilePatchStart(dc *ws.DashboardConn, data map[string]any) 
 	payload := copyMap(data)
 	payload["requestId"] = reqID
 	if !r.sendAs(dc, clientID, "file_patch_start", payload) {
-		r.endPatch(reqID)
+		r.endFileOp(reqID)
 		refuse("offline", "the machine's agent could not be reached")
 		return
 	}
@@ -93,7 +93,7 @@ func (r *Relay) handleFilePatchNext(dc *ws.DashboardConn, event string, data map
 		payload["offset"], payload["data"] = data["offset"], data["data"]
 	}
 	if !r.sendAs(dc, op.ClientID, event, payload) {
-		r.endPatch(reqID)
+		r.endFileOp(reqID)
 		fail(op.ClientID, "offline", "the connection to the machine's agent was lost")
 	}
 }
@@ -107,7 +107,7 @@ func (r *Relay) handleFilePatchAnswer(clientID, event string, data map[string]an
 		return
 	}
 	if event == "file_patch_result" {
-		r.endPatch(reqID)
+		r.endFileOp(reqID)
 	}
 	if !r.dash.SendTo(op.DashConnID, event, mergeClientID(clientID, data)) {
 		r.log.Warn(fmt.Sprintf("%s dropped: dashboard connection gone", event),
@@ -127,7 +127,7 @@ func (r *Relay) patch(reqID string) (fileOp, bool) {
 	return *op, true
 }
 
-func (r *Relay) endPatch(reqID string) {
+func (r *Relay) endFileOp(reqID string) {
 	r.fileMu.Lock()
 	defer r.fileMu.Unlock()
 	delete(r.fileOps, reqID)
