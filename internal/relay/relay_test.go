@@ -485,6 +485,54 @@ func TestFilePutResult_FailureRetiresOp(t *testing.T) {
 	}
 }
 
+func TestDirList_AnswersWhoAsked(t *testing.T) {
+	r, md, store := testRelay(t)
+	store.AddClient("node-1", nil)
+	store.AddClient("node-2", nil)
+
+	r.HandleDashboardEvent(newMockDC("dash-1"), makeMsg("dir_list_request", map[string]any{
+		"clientId": "node-1", "requestId": "l1", "path": "/srv", "mode": "remote", "host": "other",
+	}))
+	asked := md.findSent("dash-1", "dir_list_dispatched")
+	if asked == nil || asked.Data["mode"] != "local" || asked.Data["requestId"] != "l1" || asked.Data["path"] != "/srv" {
+		t.Fatalf("dir_list_dispatched = %+v", asked)
+	}
+
+	answer := makeMsg("dir_list_response", map[string]any{
+		"requestId": "l1", "path": "/srv", "entries": []any{map[string]any{"name": "www", "type": "dir"}},
+	})
+	// Another machine can't answer for this one.
+	r.HandleAgentEvent("node-2", answer)
+	if md.findSent("dash-1", "dir_list_response") != nil {
+		t.Fatal("an answer from another machine was passed on")
+	}
+	r.HandleAgentEvent("node-1", answer)
+	got := md.findSent("dash-1", "dir_list_response")
+	if got == nil || got.Data["clientId"] != "node-1" || len(got.Data["entries"].([]any)) != 1 {
+		t.Fatalf("dir_list_response = %+v", got)
+	}
+	if md.findBroadcast("dir_list_response") != nil {
+		t.Error("the names of files went to every dashboard")
+	}
+	if len(r.fileOps) != 0 {
+		t.Errorf("file ops = %d, want 0", len(r.fileOps))
+	}
+}
+
+func TestDirList_ClientOffline(t *testing.T) {
+	r, md, _ := testRelay(t)
+	r.HandleDashboardEvent(newMockDC("dash-1"), makeMsg("dir_list_request", map[string]any{
+		"clientId": "ghost", "requestId": "l1", "path": "/srv",
+	}))
+	got := md.findSent("dash-1", "dir_list_response")
+	if got == nil || got.Data["error"] != "client offline" || got.Data["requestId"] != "l1" || got.Data["path"] != "/srv" {
+		t.Fatalf("dir_list_response = %+v", got)
+	}
+	if len(r.fileOps) != 0 {
+		t.Errorf("file ops = %d, want 0", len(r.fileOps))
+	}
+}
+
 func TestFileGetRequest_CreatesOp(t *testing.T) {
 	r, _, store := testRelay(t)
 	store.AddClient("node-1", nil)
@@ -1321,6 +1369,7 @@ func TestDashboardEvent_NonAdminDeniedPrivilegedEvents(t *testing.T) {
 		"shell_start", "start_shell", "shell_input", "shell_resize", "shell_close",
 		"shell_attach", "shell_detach", "shell_list",
 		"exec_request", "exec_cancel",
+		"dir_list_request",
 		"file_get_request", "file_put_start", "file_put_chunk", "file_put_finish",
 		"file_delete_request", "file_chmod_request", "file_mkdir_request",
 		"file_rename_request",
