@@ -1,8 +1,8 @@
 // Package reports keeps the diagnostics reports that devices send.
 //
 // A report holds a device's full logs, network names and serial numbers, so the
-// directory and its files are readable by the server's own user only, and nothing
-// serves them back over HTTP: they are read on the host.
+// directory and its files are readable by the server's own user only. Over HTTP
+// only admins may read them (see internal/api).
 package reports
 
 import (
@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -31,7 +32,15 @@ const (
 	prefix   = "report-"
 	suffix   = ".txt.gz"
 	incoming = ".incoming-"
+	stamp    = "20060102T150405.000Z"
 )
+
+// nameRe matches the names Save gives, and so nothing that leads out of the
+// directory.
+var nameRe = regexp.MustCompile(`^report-(\d{8}T\d{6}\.\d{3}Z)-[0-9a-f]{8}\.txt\.gz$`)
+
+// ErrNotFound is returned for a name that no stored report has.
+var ErrNotFound = errors.New("reports: no such report")
 
 // ErrNotGzip is returned for a body that isn't a gzip stream.
 var ErrNotGzip = errors.New("reports: not gzip")
@@ -120,13 +129,64 @@ func (s *Store) Save(body io.Reader) (Saved, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Names sort by age.
-	name := prefix + s.now().UTC().Format("20060102T150405.000Z") + "-" + hex.EncodeToString(id[:]) + suffix
+	name := prefix + s.now().UTC().Format(stamp) + "-" + hex.EncodeToString(id[:]) + suffix
 	if err := os.Rename(f.Name(), filepath.Join(s.dir, name)); err != nil {
 		return Saved{}, fmt.Errorf("reports: store: %w", err)
 	}
 	saved := Saved{Name: name, Size: size}
 	saved.Removed, err = s.prune()
 	return saved, err
+}
+
+// Info describes a stored report, for a list.
+type Info struct {
+	Name       string
+	Size       int64
+	ReceivedAt time.Time
+}
+
+// List returns the stored reports, newest first.
+func (s *Store) List() ([]Info, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, fmt.Errorf("reports: read directory: %w", err)
+	}
+	var list []Info
+	for _, e := range entries {
+		match := nameRe.FindStringSubmatch(e.Name())
+		if match == nil {
+			continue
+		}
+		at, err := time.Parse(stamp, match[1])
+		if err != nil {
+			continue // Digits, but not a date: Save didn't name it.
+		}
+		info, err := e.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Removed since, to make room.
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reports: read %s: %w", e.Name(), err)
+		}
+		list = append(list, Info{Name: e.Name(), Size: info.Size(), ReceivedAt: at})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name > list[j].Name })
+	return list, nil
+}
+
+// Read opens a stored report, compressed as it was sent. The caller closes it.
+func (s *Store) Read(name string) (*os.File, error) {
+	if !nameRe.MatchString(name) {
+		return nil, ErrNotFound
+	}
+	f, err := os.Open(filepath.Join(s.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reports: open: %w", err)
+	}
+	return f, nil
 }
 
 // prune removes the oldest reports beyond Keep. Files with other names are not touched.

@@ -4,6 +4,8 @@ import { checkAuth, isAdmin } from './lib/auth.js';
 import DashboardView from './views/DashboardView.vue';
 import ExecAllowlistView from './views/ExecAllowlistView.vue';
 import AuditView from './views/AuditView.vue';
+import DeviceReportsView from './views/DeviceReportsView.vue';
+import DeviceReportView from './views/DeviceReportView.vue';
 import ActionsView from './views/ActionsView.vue';
 import LogsView from './views/LogsView.vue';
 import SmsView from './views/SmsView.vue';
@@ -57,6 +59,18 @@ const router = createRouter({
     {
       path: '/admin/audit',
       component: AuditView,
+      meta: { requiresAuth: true, requiresAdmin: true }
+    },
+    {
+      // Diagnostics reports that devices send. Admin-gated server-side too:
+      // they hold full logs.
+      path: '/admin/reports',
+      component: DeviceReportsView,
+      meta: { requiresAuth: true, requiresAdmin: true }
+    },
+    {
+      path: '/admin/reports/:name',
+      component: DeviceReportView,
       meta: { requiresAuth: true, requiresAdmin: true }
     },
     { 

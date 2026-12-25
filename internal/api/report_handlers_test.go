@@ -104,3 +104,60 @@ func TestLimitBody_OnePathTakesMore(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceReports_ReadByAdminsOnly(t *testing.T) {
+	deps, _ := reportDeps(t)
+	deps.AuditPath = filepath.Join(t.TempDir(), "audit.jsonl")
+	log, err := audit.Open(deps.AuditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	deps.Audit = log
+	// Somebody signed in, who isn't an admin.
+	deps.AdminMiddleware = DenyAll(http.StatusForbidden, "forbidden")
+	person := NewRouter(deps, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.RemoteAddr = "192.0.2.7:1234"
+			next.ServeHTTP(w, r)
+		})
+	})
+	w := sendReport(person, deviceReportsPath, "application/gzip", gzipOf(10))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d", w.Code)
+	}
+	path := deviceReportsPath + "/" + decodeJSON(t, w)["name"].(string)
+	for _, p := range []string{deviceReportsPath, path} {
+		if w := doRequest(t, person, "GET", p, ""); w.Code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403", p, w.Code)
+		}
+	}
+
+	deps.AdminMiddleware = PassThrough
+	admin := NewRouter(deps, PassThrough)
+	list := decodeJSON(t, doRequest(t, admin, "GET", deviceReportsPath, ""))["reports"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["remote"] != "192.0.2.7" || list[0].(map[string]any)["bytes"] != float64(10) {
+		t.Fatalf("list = %v", list)
+	}
+	w = doRequest(t, admin, "GET", path, "")
+	want, _ := io.ReadAll(gzipOf(10))
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), want) {
+		t.Fatalf("status = %d, body %q", w.Code, w.Body)
+	}
+	if kind, how := w.Header().Get("Content-Type"), w.Header().Get("Content-Disposition"); kind != "application/gzip" || !strings.HasPrefix(how, "attachment") {
+		t.Errorf("sent as %q, %q", kind, how)
+	}
+	for _, name := range []string{"/other", "/..%2Faudit.jsonl"} {
+		if w := doRequest(t, admin, "GET", deviceReportsPath+name, ""); w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", name, w.Code)
+		}
+	}
+}
+
+func TestDeviceReports_EmptyListIsAList(t *testing.T) {
+	deps, _ := reportDeps(t)
+	w := doRequest(t, NewRouter(deps, PassThrough), "GET", deviceReportsPath, "")
+	if !strings.Contains(w.Body.String(), `"reports":[]`) {
+		t.Errorf("body = %s", w.Body)
+	}
+}

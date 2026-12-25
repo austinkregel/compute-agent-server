@@ -145,6 +145,11 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 			r.Get("/api/audit", handleAuditGet(deps))
 			r.Get("/api/audit/verify", handleAuditVerify(deps))
 
+			// Reading diagnostics reports. Admin-gated: they hold a device's full
+			// logs. Anybody signed in may send one (above).
+			r.Get(deviceReportsPath, handleDeviceReportList(deps))
+			r.Get(deviceReportsPath+"/{name}", handleDeviceReportRead(deps))
+
 			// Canonical command allowlist (pushed to all agents on change + on connect)
 			r.Get("/api/server/exec-allowlist", handleExecAllowlistGet(deps))
 			r.Put("/api/server/exec-allowlist", handleExecAllowlistPut(deps))

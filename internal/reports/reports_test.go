@@ -122,3 +122,41 @@ func TestOpenClearsUnfinishedUploads(t *testing.T) {
 		t.Errorf("left %v", names)
 	}
 }
+
+func TestListAndRead(t *testing.T) {
+	s, dir := open(t)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { at = at.Add(time.Hour); return at }
+	var names []string
+	for i := 0; i < 2; i++ {
+		saved, err := s.Save(bytes.NewReader(report))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, saved.Name)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List()
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %v, %v", list, err)
+	}
+	if list[0].Name != names[1] || !list[0].ReceivedAt.Equal(at) || list[0].Size != int64(len(report)) {
+		t.Errorf("newest = %+v", list[0])
+	}
+
+	f, err := s.Read(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, report) {
+		t.Errorf("read %q, %v", got, err)
+	}
+	for _, name := range []string{"", "notes.txt", "../" + names[0], "report-20260101T000000.000Z-00000000.txt.gz"} {
+		if _, err := s.Read(name); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+}
