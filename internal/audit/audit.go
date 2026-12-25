@@ -45,6 +45,7 @@ const (
 	TypePrivilegedEvent = "privileged_event"
 	TypeEventDenied     = "event_denied"
 	TypeAllowlistChange = "allowlist_change"
+	TypeDeviceReport    = "device_report"
 
 	// TypeFirstSeen marks the first time a given (subject, network, client)
 	// combination appears: a new account, or a familiar account from an
