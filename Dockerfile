@@ -31,6 +31,8 @@ COPY --from=client-build /src/client/dist /app/client/dist
 # server-config.json (SERVER_CONFIG_PATH), data/ (sqlite DSN default), and
 # certs/ (optional TLS pair — falls back to plain HTTP if absent) are all
 # resolved relative to CWD by the binary itself; mount them here as needed.
+# Without a server-config.json every setting comes from the environment: PORT,
+# AUTH_TOKEN and the OIDC_* variables are then required (internal/config).
 VOLUME ["/app/data", "/app/certs"]
 EXPOSE 8443
 # Re-invokes this same binary (--healthcheck) rather than shelling out — the

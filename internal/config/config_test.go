@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -194,6 +195,119 @@ func TestLoad_MissingFile(t *testing.T) {
 	_, err := Load("/nonexistent/path/config.json")
 	if err == nil {
 		t.Fatal("Load() should fail on missing file")
+	}
+}
+
+// inEmptyDir runs the test where there is no server-config.json, with a complete
+// configuration in the environment.
+func inEmptyDir(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	t.Setenv("SERVER_CONFIG_PATH", "")
+	for key, value := range map[string]string{
+		"PORT":               "8443",
+		"AUTH_TOKEN":         "env-token",
+		"OIDC_ENABLED":       "true",
+		"OIDC_ISSUER":        "https://issuer.example.com",
+		"OIDC_CLIENT_ID":     "id",
+		"OIDC_CLIENT_SECRET": "secret",
+		"OIDC_REDIRECT_URI":  "https://example.com/auth/callback",
+		"OIDC_BASE_URL":      "https://example.com",
+	} {
+		t.Setenv(key, value)
+	}
+}
+
+func TestLoad_WithoutFileUsesEnvironment(t *testing.T) {
+	inEmptyDir(t)
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Port != 8443 || cfg.AuthToken != "env-token" || cfg.OIDC.ClientID != "id" {
+		t.Errorf("Load() = %+v, want the values of the environment", cfg)
+	}
+	if cfg.PingIntervalSec != 30 {
+		t.Errorf("PingIntervalSec = %d, want the default 30", cfg.PingIntervalSec)
+	}
+	if cfg.Source != "environment" {
+		t.Errorf("Source = %q, want environment", cfg.Source)
+	}
+}
+
+func TestLoad_WithoutFileStillValidates(t *testing.T) {
+	for _, key := range []string{"PORT", "AUTH_TOKEN", "OIDC_ENABLED", "OIDC_CLIENT_SECRET"} {
+		t.Run(key, func(t *testing.T) {
+			inEmptyDir(t)
+			t.Setenv(key, "")
+
+			_, err := Load("")
+			if err == nil {
+				t.Fatalf("Load() succeeded without %s", key)
+			}
+			if !strings.Contains(err.Error(), "there is no server-config.json") {
+				t.Errorf("error = %q, want it to say there is no config file", err)
+			}
+		})
+	}
+}
+
+func TestLoad_ReadsDefaultFile(t *testing.T) {
+	inEmptyDir(t)
+	if err := os.WriteFile("server-config.json", []byte(`{"githubUser": "from-file"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.GithubUser != "from-file" || cfg.Source != "server-config.json" {
+		t.Errorf("GithubUser = %q, Source = %q, want those of the file", cfg.GithubUser, cfg.Source)
+	}
+}
+
+// Docker makes a directory of a bind mount whose source is missing.
+func TestLoad_DefaultFileThatCannotBeRead(t *testing.T) {
+	inEmptyDir(t)
+	if err := os.Mkdir("server-config.json", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(""); err == nil {
+		t.Fatal("Load() ignored a server-config.json it could not read")
+	}
+}
+
+func TestLoad_NamedFileHasToExist(t *testing.T) {
+	inEmptyDir(t)
+	if _, err := Load("typo.json"); err == nil {
+		t.Error("Load() ignored a missing --config")
+	}
+	t.Setenv("SERVER_CONFIG_PATH", "typo.json")
+	if _, err := Load(""); err == nil {
+		t.Error("Load() ignored a missing SERVER_CONFIG_PATH")
+	}
+}
+
+func TestLoad_PathWinsOverEnvironmentPath(t *testing.T) {
+	inEmptyDir(t)
+	t.Setenv("SERVER_CONFIG_PATH", writeTestConfig(t, `{"githubUser": "from-variable"}`))
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.GithubUser != "from-variable" {
+		t.Errorf("GithubUser = %q, want SERVER_CONFIG_PATH's", cfg.GithubUser)
+	}
+
+	cfg, err = Load(writeTestConfig(t, `{"githubUser": "from-path"}`))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.GithubUser != "from-path" {
+		t.Errorf("GithubUser = %q, want the given path's", cfg.GithubUser)
 	}
 }
 
