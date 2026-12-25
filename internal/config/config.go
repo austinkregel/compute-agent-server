@@ -62,6 +62,11 @@ type Config struct {
 	// rotation and filtering cannot affect it.
 	AuditLogFile string `json:"auditLogFile"`
 
+	// DeviceReportsDir is where the diagnostics reports that devices send are
+	// kept (internal/reports). They hold full logs, so the directory is private
+	// to the server's user.
+	DeviceReportsDir string `json:"deviceReportsDir"`
+
 	// InsecureAllowUnauthenticated permits running with oidc.enabled false.
 	// Without OIDC there is no authentication middleware, so every /api/*
 	// route — including server shutdown and exec-allowlist mutation, which
@@ -242,6 +247,10 @@ func (c *Config) applyDefaults() {
 	if c.AuditLogFile == "" {
 		c.AuditLogFile = filepath.Join(".", "audit.jsonl")
 	}
+	if c.DeviceReportsDir == "" {
+		// Below data/, like the database: the container image keeps that on a volume.
+		c.DeviceReportsDir = filepath.Join("data", "device-reports")
+	}
 }
 
 // legacySMSKeyPath is where the SMS encryption key defaulted before it moved
@@ -348,6 +357,9 @@ func (c *Config) applyEnvOverrides() {
 
 	if v := os.Getenv("AUDIT_LOG_FILE"); v != "" {
 		c.AuditLogFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("DEVICE_REPORTS_DIR"); v != "" {
+		c.DeviceReportsDir = strings.TrimSpace(v)
 	}
 	if v := os.Getenv("INSECURE_ALLOW_UNAUTHENTICATED"); v != "" {
 		c.InsecureAllowUnauthenticated = v == "true" || v == "1"

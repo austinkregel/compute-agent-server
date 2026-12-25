@@ -23,6 +23,7 @@ import (
 	"github.com/austinkregel/compute-agent-server/internal/config"
 	"github.com/austinkregel/compute-agent-server/internal/database"
 	"github.com/austinkregel/compute-agent-server/internal/relay"
+	"github.com/austinkregel/compute-agent-server/internal/reports"
 	"github.com/austinkregel/compute-agent-server/internal/state"
 	"github.com/austinkregel/compute-agent-server/internal/ws"
 	"github.com/austinkregel/compute-agent/pkg/logging"
@@ -59,6 +60,10 @@ type Deps struct {
 	Audit *audit.Logger
 	// AuditPath is where Audit writes; the read endpoint reads it back.
 	AuditPath string
+
+	// Reports keeps the diagnostics reports devices send. Nil when its directory
+	// couldn't be opened (see server.New): the endpoint then answers 503.
+	Reports *reports.Store
 }
 
 // DenyAll is the middleware installed when no authentication or authorization
@@ -96,7 +101,8 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 	r.Use(SecurityHeaders)
 	r.Use(NormalizeSlashes)
 	r.Use(JSONContentType)
-	r.Use(LimitBody(1 << 20)) // 1 MB, matching Node.js express.json limit
+	// 1 MB, matching Node.js express.json limit
+	r.Use(LimitBody(1<<20, map[string]int64{deviceReportsPath: reports.MaxBytes}))
 
 	// Public: auth status (no auth required)
 	if deps.AuthStatusHandler != nil {
@@ -121,6 +127,9 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 		r.Get("/api/client/{clientId}/stats", handleClientStats(deps))
 		r.Get("/api/client/{clientId}/alerts", handleClientAlerts(deps))
 
+		// Diagnostics reports from people's devices
+		r.Post(deviceReportsPath, handleDeviceReport(deps))
+
 		// Admin-gated routes: in addition to authentication, these require the
 		// admin role when deps.AdminMiddleware is set (M2). Mutating the exec
 		// allowlist or power-cycling agents is privileged.
@@ -135,6 +144,11 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 			// Audit trail. Admin-gated: it names who was where and when.
 			r.Get("/api/audit", handleAuditGet(deps))
 			r.Get("/api/audit/verify", handleAuditVerify(deps))
+
+			// Reading diagnostics reports. Admin-gated: they hold a device's full
+			// logs. Anybody signed in may send one (above).
+			r.Get(deviceReportsPath, handleDeviceReportList(deps))
+			r.Get(deviceReportsPath+"/{name}", handleDeviceReportRead(deps))
 
 			// Canonical command allowlist (pushed to all agents on change + on connect)
 			r.Get("/api/server/exec-allowlist", handleExecAllowlistGet(deps))

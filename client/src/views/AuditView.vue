@@ -141,6 +141,7 @@ const TYPES = [
   { value: 'privileged_event', label: 'Privileged event' },
   { value: 'event_denied', label: 'Event denied' },
   { value: 'allowlist_change', label: 'Allowlist change' },
+  { value: 'device_report', label: 'Device report' },
 ];
 
 const events = ref([]);

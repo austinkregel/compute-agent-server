@@ -21,6 +21,7 @@ import (
 	"github.com/austinkregel/compute-agent-server/internal/database"
 	"github.com/austinkregel/compute-agent-server/internal/heartbeat"
 	"github.com/austinkregel/compute-agent-server/internal/relay"
+	"github.com/austinkregel/compute-agent-server/internal/reports"
 	"github.com/austinkregel/compute-agent-server/internal/spa"
 	"github.com/austinkregel/compute-agent-server/internal/state"
 	tlspkg "github.com/austinkregel/compute-agent-server/internal/tls"
@@ -44,6 +45,7 @@ type Server struct {
 	allowlist  *allowlist.Store
 	sms        *database.SMSStore
 	audit      *audit.Logger
+	reports    *reports.Store
 
 	// EnableCLI controls whether the interactive CLI runs. Defaults to true.
 	EnableCLI bool
@@ -110,6 +112,14 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 		log.Error("sms encryption key unavailable; SMS history will not be persisted", "error", err)
 	} else {
 		s.sms = database.NewSMSStore(db, key)
+	}
+
+	// Diagnostics reports from devices. Non-fatal like SMS: without it the
+	// endpoint answers 503, and the rest of the control plane runs.
+	if store, err := reports.Open(cfg.DeviceReportsDir); err != nil {
+		log.Error("device reports unavailable; none will be accepted", "dir", cfg.DeviceReportsDir, "error", err)
+	} else {
+		s.reports = store
 	}
 
 	// Agent handler
@@ -389,6 +399,7 @@ func (s *Server) buildHandler() http.Handler {
 		SMS:       s.sms,
 		Audit:     s.audit,
 		AuditPath: s.cfg.AuditLogFile,
+		Reports:   s.reports,
 		StartTime: time.Now(),
 	}
 	if s.oidc == nil && s.cfg.InsecureAllowUnauthenticated {
