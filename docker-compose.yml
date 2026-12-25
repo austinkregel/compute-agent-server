@@ -4,7 +4,10 @@
 # Build locally:  docker compose -f server/docker-compose.yml build
 # Run:            docker compose -f server/docker-compose.yml up -d
 # Config:         copy server/server-example.json -> server/server-config.json
-#                 (gitignored) and fill it in before starting.
+#                 (gitignored) and fill it in before starting. Or remove its
+#                 mount below and set everything as environment variables: PORT,
+#                 AUTH_TOKEN, OIDC_ENABLED=true, OIDC_ISSUER, OIDC_CLIENT_ID,
+#                 OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI and OIDC_BASE_URL.
 #
 # Traefik TLS integration (internal/traefikcert, internal/traefikroute) is
 # opt-in via server-config.json: set tlsDomain, traefikAcmePath

@@ -74,7 +74,7 @@ func main() {
 	var cfgPath string
 	var showVersion bool
 	var healthcheck bool
-	flag.StringVar(&cfgPath, "config", config.DefaultPath(), "Path to server-config.json")
+	flag.StringVar(&cfgPath, "config", "", "Path to the config file (default SERVER_CONFIG_PATH, or server-config.json if there is one)")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&healthcheck, "healthcheck", false, "Check server health and exit (for Docker HEALTHCHECK)")
 	flag.Parse()
@@ -108,6 +108,7 @@ func main() {
 
 	log.Info("compute-agent-server starting",
 		"version", version.Short(),
+		"config", cfg.Source,
 		"port", cfg.Port,
 		"oidc_enabled", cfg.OIDC.Enabled,
 	)

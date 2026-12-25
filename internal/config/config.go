@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +13,9 @@ import (
 
 // Config captures all runtime knobs for the Go server.
 type Config struct {
+	// Source is the file the config was read from, or "environment" without one.
+	Source string `json:"-"`
+
 	Port                        int      `json:"port"`
 	AuthToken                   string   `json:"authToken"`
 	LogFile                     string   `json:"logFile"`
@@ -137,30 +141,52 @@ type LoggingConfig struct {
 	Level    string `json:"level"`
 }
 
-// DefaultPath returns the config path, honoring SERVER_CONFIG_PATH.
-func DefaultPath() string {
-	if override := os.Getenv("SERVER_CONFIG_PATH"); override != "" {
-		return override
-	}
-	return filepath.Join(".", "server-config.json")
-}
+// defaultFile is read from the working directory when no path is named.
+const defaultFile = "server-config.json"
 
 // Load reads the config file, applies env overrides, defaults, and validation.
+//
+// The file is path, or SERVER_CONFIG_PATH when path is empty, or
+// server-config.json when neither is set. Only that last one may be missing:
+// every setting then comes from the environment. A path that somebody named has
+// to be there, so that a typo cannot start the server without its settings.
 func Load(path string) (*Config, error) {
+	if path == "" {
+		path = os.Getenv("SERVER_CONFIG_PATH")
+	}
+	if path != "" {
+		return loadFile(path)
+	}
+	if _, err := os.Stat(defaultFile); errors.Is(err, fs.ErrNotExist) {
+		cfg, err := (&Config{Source: "environment"}).finish()
+		if err != nil {
+			return nil, fmt.Errorf("there is no %s, and the environment is incomplete: %w", defaultFile, err)
+		}
+		return cfg, nil
+	}
+	return loadFile(defaultFile)
+}
+
+func loadFile(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	var cfg Config
+	cfg := Config{Source: path}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	cfg.applyEnvOverrides()
-	cfg.applyDefaults()
-	if err := cfg.Validate(); err != nil {
+	return cfg.finish()
+}
+
+// finish applies env overrides, defaults, and validation.
+func (c *Config) finish() (*Config, error) {
+	c.applyEnvOverrides()
+	c.applyDefaults()
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return &cfg, nil
+	return c, nil
 }
 
 // Validate ensures the minimum viable fields are set.
