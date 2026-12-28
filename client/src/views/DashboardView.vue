@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { clientIds } from '../lib/sharedWS.js';
+import { isAdmin } from '../lib/auth.js';
 import { deviceRestriction } from '../lib/deviceAccess.js';
 import DeviceNotice from '../components/DeviceNotice.vue';
 
@@ -24,7 +25,7 @@ const restriction = computed(() => deviceRestriction(clientIds.value.find(c => c
 
     <!-- Tools -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <div class="rounded-lg bg-white dark:bg-gray-800 overflow-hidden">
+      <div v-if="isAdmin" class="rounded-lg bg-white dark:bg-gray-800 overflow-hidden">
         <button class="flex items-center justify-between w-full text-left p-5" @click="showCron = !showCron">
           <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Cron Editor</h3>
           <svg class="w-4 h-4 text-gray-400 transition-transform" :class="{ 'rotate-180': showCron }" fill="none" stroke="currentColor" viewBox="0 0 24 24">

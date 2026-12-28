@@ -188,16 +188,16 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 			r.Get("/api/client/{clientId}/sms/threads", handleSMSThreads(deps))
 			r.Get("/api/client/{clientId}/sms/threads/{threadId}/messages", handleSMSMessages(deps))
 			r.Post("/api/client/{clientId}/sms/send", handleSMSSend(deps))
+
+			// Cron, of this server and of a machine (admin_run on its agent).
+			// Admin-gated: a job is a command that runs there, and existing ones
+			// can hold passwords.
+			r.Get("/api/cron", handleCronGet(deps))
+			r.Put("/api/cron", handleCronPut(deps))
+			r.Post("/api/cron/validate", handleCronValidate(deps))
+			r.Get("/api/client/{clientId}/cron", handleRemoteCronGet(deps))
+			r.Put("/api/client/{clientId}/cron", handleRemoteCronPut(deps))
 		})
-
-		// Local cron
-		r.Get("/api/cron", handleCronGet(deps))
-		r.Put("/api/cron", handleCronPut(deps))
-		r.Post("/api/cron/validate", handleCronValidate(deps))
-
-		// Remote client cron (sends admin_run to agent, waits for response)
-		r.Get("/api/client/{clientId}/cron", handleRemoteCronGet(deps))
-		r.Put("/api/client/{clientId}/cron", handleRemoteCronPut(deps))
 
 		// Legacy/deprecated task endpoints
 		r.Get("/api/tasks", func(w http.ResponseWriter, r *http.Request) {
