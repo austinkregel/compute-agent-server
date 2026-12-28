@@ -80,8 +80,7 @@ func handleSMSMessages(deps Deps) http.HandlerFunc {
 func handleSMSSend(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		clientID := chi.URLParam(r, "clientId")
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "sms_send") {
 			return
 		}
 
@@ -95,12 +94,15 @@ func handleSMSSend(deps Deps) http.HandlerFunc {
 		}
 
 		token := fmt.Sprintf("sms-send-%s-%d", clientID, time.Now().UnixMilli())
-		ch := deps.Relay.RegisterGenericPending(token)
-		defer deps.Relay.UnregisterGenericPending(token)
+		ch := deps.Relay.RegisterGenericPending(clientID, token)
+		defer deps.Relay.UnregisterGenericPending(clientID, token)
 
-		ws.SendSignedCommand(deps.Store, clientID, "sms_send", map[string]any{
+		if !ws.SendSignedCommand(deps.Store, clientID, "sms_send", map[string]any{
 			"token": token, "to": body.To, "body": body.Body,
-		}, deps.Log)
+		}, deps.Log) {
+			writeNotSent(w)
+			return
+		}
 
 		select {
 		case result := <-ch:

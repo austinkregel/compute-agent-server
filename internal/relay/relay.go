@@ -81,11 +81,11 @@ type Relay struct {
 
 	// Pending cron/admin results: token → channel for synchronous wait
 	pendingMu      sync.Mutex
-	pendingResults map[string]chan adminResult
+	pendingResults map[pendingKey]chan adminResult
 
 	// Generic pending responses: token → channel for arbitrary JSON results
 	genericMu      sync.Mutex
-	genericPending map[string]chan map[string]any
+	genericPending map[pendingKey]chan map[string]any
 
 	// sms persists SMS threads/messages (nil until SetSMSStore is called —
 	// only wired when the server has a working database connection).
@@ -137,44 +137,49 @@ type adminResult struct {
 	ExitCode int
 }
 
+// pendingKey is what a result is waited for by: only the machine that was asked can answer.
+type pendingKey struct{ clientID, token string }
+
 // RegisterPendingResult creates a channel that will receive the admin_result
-// matching the given token. Caller must call UnregisterPendingResult when done.
-func (r *Relay) RegisterPendingResult(token string) <-chan adminResult {
+// of this machine that matches the given token. Caller must call
+// UnregisterPendingResult when done.
+func (r *Relay) RegisterPendingResult(clientID, token string) <-chan adminResult {
 	ch := make(chan adminResult, 1)
 	r.pendingMu.Lock()
-	r.pendingResults[token] = ch
+	r.pendingResults[pendingKey{clientID, token}] = ch
 	r.pendingMu.Unlock()
 	return ch
 }
 
 // UnregisterPendingResult removes a pending result channel.
-func (r *Relay) UnregisterPendingResult(token string) {
+func (r *Relay) UnregisterPendingResult(clientID, token string) {
 	r.pendingMu.Lock()
-	delete(r.pendingResults, token)
+	delete(r.pendingResults, pendingKey{clientID, token})
 	r.pendingMu.Unlock()
 }
 
 // RegisterGenericPending creates a channel for receiving an arbitrary JSON
-// response keyed by token. Caller must call UnregisterGenericPending when done.
-func (r *Relay) RegisterGenericPending(token string) <-chan map[string]any {
+// response of this machine keyed by token. Caller must call
+// UnregisterGenericPending when done.
+func (r *Relay) RegisterGenericPending(clientID, token string) <-chan map[string]any {
 	ch := make(chan map[string]any, 1)
 	r.genericMu.Lock()
-	r.genericPending[token] = ch
+	r.genericPending[pendingKey{clientID, token}] = ch
 	r.genericMu.Unlock()
 	return ch
 }
 
 // UnregisterGenericPending removes a generic pending channel.
-func (r *Relay) UnregisterGenericPending(token string) {
+func (r *Relay) UnregisterGenericPending(clientID, token string) {
 	r.genericMu.Lock()
-	delete(r.genericPending, token)
+	delete(r.genericPending, pendingKey{clientID, token})
 	r.genericMu.Unlock()
 }
 
-// ResolveGenericPending delivers a response to a waiting generic pending channel.
-func (r *Relay) ResolveGenericPending(token string, data map[string]any) bool {
+// ResolveGenericPending delivers a machine's response to a waiting generic pending channel.
+func (r *Relay) ResolveGenericPending(clientID, token string, data map[string]any) bool {
 	r.genericMu.Lock()
-	ch, ok := r.genericPending[token]
+	ch, ok := r.genericPending[pendingKey{clientID, token}]
 	r.genericMu.Unlock()
 	if ok {
 		select {
@@ -214,8 +219,8 @@ func New(store *state.Store, log *logging.Logger, dash DashSender) *Relay {
 		shellLists:     make(map[string]shellListRequest),
 		logSessions:    make(map[string]*logTailSession),
 		fileOps:        make(map[string]*fileOp),
-		pendingResults: make(map[string]chan adminResult),
-		genericPending: make(map[string]chan map[string]any),
+		pendingResults: make(map[pendingKey]chan adminResult),
+		genericPending: make(map[pendingKey]chan map[string]any),
 	}
 }
 
@@ -511,7 +516,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "compose_scan_response", "compose_parse_response":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			if r.ResolveGenericPending(token, merged) {
+			if r.ResolveGenericPending(clientID, token, merged) {
 				return
 			}
 		}
@@ -521,7 +526,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "stack_deploy_result", "stack_stop_result", "stack_status_response":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			r.ResolveGenericPending(token, merged)
+			r.ResolveGenericPending(clientID, token, merged)
 		}
 		r.dash.Broadcast(msg.Event, merged)
 
@@ -533,7 +538,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "container_inventory_response":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			r.ResolveGenericPending(token, merged)
+			r.ResolveGenericPending(clientID, token, merged)
 		}
 		r.dash.Broadcast(msg.Event, merged)
 
@@ -545,7 +550,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "container_logs_response", "container_logs_error":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			r.ResolveGenericPending(token, merged)
+			r.ResolveGenericPending(clientID, token, merged)
 		}
 		r.dash.Broadcast(msg.Event, merged)
 
@@ -562,7 +567,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "sms_send_result":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			r.ResolveGenericPending(token, merged)
+			r.ResolveGenericPending(clientID, token, merged)
 		}
 		r.dash.Broadcast(msg.Event, merged)
 
@@ -573,7 +578,7 @@ func (r *Relay) HandleAgentEvent(clientID string, msg *ws.Message) {
 	case "sms_thread_response", "sms_messages_response":
 		merged := mergeClientID(clientID, data)
 		if token, ok := data["token"].(string); ok && token != "" {
-			r.ResolveGenericPending(token, merged)
+			r.ResolveGenericPending(clientID, token, merged)
 		}
 		r.dash.Broadcast(msg.Event, merged)
 	}
@@ -687,8 +692,8 @@ func (r *Relay) handleShellStart(dc *ws.DashboardConn, data map[string]any) {
 		r.dash.SendTo(dc.ID, "shell_error", map[string]any{"message": "clientId required"})
 		return
 	}
-	if !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "shell_error", map[string]any{"message": "Client offline", "clientId": clientID})
+	if why := r.unavailable(clientID, "shell_start"); why != "" {
+		r.dash.SendTo(dc.ID, "shell_error", map[string]any{"message": why, "clientId": clientID})
 		return
 	}
 
@@ -732,6 +737,15 @@ func (r *Relay) handleShellStart(dc *ws.DashboardConn, data map[string]any) {
 	r.dash.SendTo(dc.ID, "shell_started", started)
 }
 
+// unavailable says why a machine can't be sent a command now, or "".
+func (r *Relay) unavailable(clientID, event string) string {
+	why := ws.Refusal(r.store, clientID, event)
+	if why == ws.Offline {
+		return "Client offline"
+	}
+	return why
+}
+
 // capability returns what an agent last reported about one of its capabilities.
 func (r *Relay) capability(clientID, name string) (state.CapabilityInfo, bool) {
 	entry := r.store.GetClient(clientID)
@@ -756,8 +770,8 @@ func (r *Relay) handleShellAttach(dc *ws.DashboardConn, data map[string]any) {
 		refuse("clientId and session required")
 		return
 	}
-	if !r.store.HasClient(clientID) {
-		refuse("Client offline")
+	if why := r.unavailable(clientID, "shell_attach"); why != "" {
+		refuse(why)
 		return
 	}
 	owner := actorOf(dc)
@@ -825,12 +839,85 @@ func (r *Relay) DetachTerminals(clientID string) {
 	}
 }
 
+// EndSessions ends all that dashboards have open on a machine that takes no such commands any
+// more. It can't be asked to end them itself: what it still sends is dropped.
+func (r *Relay) EndSessions(clientID, reason string) {
+	type message struct {
+		connID, event string
+		data          map[string]any
+	}
+	var ended []message
+	end := func(connID, event string, data map[string]any) {
+		data["clientId"] = clientID
+		ended = append(ended, message{connID, event, data})
+	}
+
+	r.shellMu.Lock()
+	for sessionID, sess := range r.shellSessions {
+		if sess.ClientID == clientID {
+			delete(r.shellSessions, sessionID)
+			event := "shell_closed"
+			if sess.Login {
+				// The agent keeps it going, and it can be asked for again if that is allowed again.
+				event = "shell_detached"
+			}
+			end(sess.DashConnID, event, map[string]any{"session": sessionID, "reason": reason})
+		}
+	}
+	for requestID, list := range r.shellLists {
+		if list.ClientID == clientID {
+			delete(r.shellLists, requestID)
+			end(list.DashConnID, "shell_list_result", map[string]any{"requestId": list.RequestID, "error": reason})
+		}
+	}
+	r.shellMu.Unlock()
+
+	r.logMu.Lock()
+	for sessionID, sess := range r.logSessions {
+		if sess.ClientID == clientID {
+			delete(r.logSessions, sessionID)
+			end(sess.DashConnID, "log_tail_closed", map[string]any{"session": sessionID, "reason": reason, "ts": nowISO()})
+		}
+	}
+	r.logMu.Unlock()
+
+	r.fileMu.Lock()
+	for requestID, op := range r.fileOps {
+		if op.ClientID != clientID {
+			continue
+		}
+		delete(r.fileOps, requestID)
+		event, data := "file_"+op.Type+"_result", map[string]any{"ok": false, "error": reason, "requestId": requestID}
+		if op.Type == "list" {
+			event, data["entries"] = "dir_list_response", []any{}
+		}
+		end(op.DashConnID, event, data)
+	}
+	r.fileMu.Unlock()
+
+	for _, m := range ended {
+		r.dash.SendTo(m.connID, m.event, m.data)
+	}
+}
+
 // agentSession returns a session that is on this agent.
 func (r *Relay) agentSession(clientID, sessionID string) (*shellSession, bool) {
 	r.shellMu.RLock()
 	defer r.shellMu.RUnlock()
 	sess, ok := r.shellSessions[sessionID]
 	return sess, ok && sess.ClientID == clientID
+}
+
+// endAgentSession returns a session that was on this agent, and forgets it.
+func (r *Relay) endAgentSession(clientID, sessionID string) (*shellSession, bool) {
+	r.shellMu.Lock()
+	defer r.shellMu.Unlock()
+	sess, ok := r.shellSessions[sessionID]
+	if !ok || sess.ClientID != clientID {
+		return nil, false
+	}
+	delete(r.shellSessions, sessionID)
+	return sess, true
 }
 
 func (r *Relay) handleShellAttached(clientID string, data map[string]any) {
@@ -857,9 +944,9 @@ type shellListRequest struct {
 
 func (r *Relay) handleShellList(dc *ws.DashboardConn, data map[string]any) {
 	clientID, theirs := str(data, "clientId"), str(data, "requestId")
-	if !r.store.HasClient(clientID) {
+	if why := r.unavailable(clientID, "shell_list"); why != "" {
 		r.dash.SendTo(dc.ID, "shell_list_result", map[string]any{
-			"clientId": clientID, "requestId": theirs, "error": "Client offline",
+			"clientId": clientID, "requestId": theirs, "error": why,
 		})
 		return
 	}
@@ -941,9 +1028,7 @@ func (r *Relay) handleShellClose(dc *ws.DashboardConn, data map[string]any) {
 
 func (r *Relay) handleShellOutput(clientID string, data map[string]any) {
 	sessionID := str(data, "session")
-	r.shellMu.RLock()
-	sess, ok := r.shellSessions[sessionID]
-	r.shellMu.RUnlock()
+	sess, ok := r.agentSession(clientID, sessionID)
 	if !ok {
 		return
 	}
@@ -961,12 +1046,7 @@ func (r *Relay) handleShellOutput(clientID string, data map[string]any) {
 
 func (r *Relay) handleShellClosed(clientID string, data map[string]any) {
 	sessionID := str(data, "session")
-	r.shellMu.Lock()
-	sess, ok := r.shellSessions[sessionID]
-	if ok {
-		delete(r.shellSessions, sessionID)
-	}
-	r.shellMu.Unlock()
+	sess, ok := r.endAgentSession(clientID, sessionID)
 	if !ok {
 		return
 	}
@@ -986,8 +1066,8 @@ func (r *Relay) handleLogTailStart(dc *ws.DashboardConn, data map[string]any) {
 		r.dash.SendTo(dc.ID, "log_tail_error", map[string]any{"message": "clientId required"})
 		return
 	}
-	if !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "log_tail_error", map[string]any{"message": "Client offline", "clientId": clientID})
+	if why := r.unavailable(clientID, "log_tail_start"); why != "" {
+		r.dash.SendTo(dc.ID, "log_tail_error", map[string]any{"message": why, "clientId": clientID})
 		return
 	}
 
@@ -1051,7 +1131,7 @@ func (r *Relay) handleLogTailOutput(clientID string, data map[string]any) {
 	r.logMu.RLock()
 	sess, ok := r.logSessions[sessionID]
 	r.logMu.RUnlock()
-	if !ok {
+	if !ok || sess.ClientID != clientID {
 		return
 	}
 
@@ -1067,6 +1147,7 @@ func (r *Relay) handleLogTailClosed(clientID string, data map[string]any) {
 	sessionID := str(data, "session")
 	r.logMu.Lock()
 	sess, ok := r.logSessions[sessionID]
+	ok = ok && sess.ClientID == clientID
 	if ok {
 		delete(r.logSessions, sessionID)
 	}
@@ -1087,8 +1168,8 @@ func (r *Relay) handleLogTailClosed(clientID string, data map[string]any) {
 
 func (r *Relay) handleFilePutStart(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "file_put_result", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "file_put_start"); why != "" {
+		r.dash.SendTo(dc.ID, "file_put_result", map[string]any{"error": why})
 		return
 	}
 
@@ -1138,9 +1219,9 @@ func (r *Relay) handleFilePutStart(dc *ws.DashboardConn, data map[string]any) {
 // needed for a local listing is passed on, so that can't be asked for here.
 func (r *Relay) handleDirListRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
+	if why := ws.Refusal(r.store, clientID, "dir_list_request"); why != "" {
 		r.dash.SendTo(dc.ID, "dir_list_response", map[string]any{
-			"error": "client offline", "clientId": clientID, "entries": []any{},
+			"error": why, "clientId": clientID, "entries": []any{},
 			"requestId": str(data, "requestId"), "path": data["path"],
 		})
 		return
@@ -1175,15 +1256,21 @@ func (r *Relay) handleDirListRequest(dc *ws.DashboardConn, data map[string]any) 
 	})
 }
 
+// takeFileOp ends an operation that this machine was asked for, and returns it.
+func (r *Relay) takeFileOp(clientID, reqID, kind string) (*fileOp, bool) {
+	r.fileMu.Lock()
+	defer r.fileMu.Unlock()
+	op, ok := r.fileOps[reqID]
+	if !ok || op.Type != kind || op.ClientID != clientID {
+		return nil, false
+	}
+	delete(r.fileOps, reqID)
+	return op, true
+}
+
 func (r *Relay) handleDirListResponse(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	ok = ok && op.Type == "list" && op.ClientID == clientID
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "list")
 	if !ok {
 		r.log.Warn("dir_list_response dropped: no pending op", "requestId", reqID, "clientId", clientID)
 		return
@@ -1196,9 +1283,9 @@ func (r *Relay) handleDirListResponse(clientID string, data map[string]any) {
 // originating dashboard connection.
 func (r *Relay) handleFileGetRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
+	if why := ws.Refusal(r.store, clientID, "file_get_request"); why != "" {
 		r.dash.SendTo(dc.ID, "file_get_result", map[string]any{
-			"ok": false, "error": "client offline", "clientId": clientID,
+			"ok": false, "error": why, "clientId": clientID,
 			"requestId": str(data, "requestId"), "path": data["path"],
 		})
 		return
@@ -1236,6 +1323,7 @@ func (r *Relay) handleFileGetChunk(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
 	r.fileMu.Lock()
 	op, ok := r.fileOps[reqID]
+	ok = ok && op.Type == "get" && op.ClientID == clientID
 	if ok {
 		op.LastSeenAt = time.Now()
 	}
@@ -1252,12 +1340,7 @@ func (r *Relay) handleFileGetChunk(clientID string, data map[string]any) {
 
 func (r *Relay) handleFileGetResult(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "get")
 	if !ok {
 		r.log.Warn("file_get_result dropped: no pending op", "requestId", reqID, "clientId", clientID)
 		return
@@ -1343,8 +1426,8 @@ func (r *Relay) handleFilePutResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleFileDeleteRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "file_delete_result", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "file_delete_request"); why != "" {
+		r.dash.SendTo(dc.ID, "file_delete_result", map[string]any{"error": why})
 		return
 	}
 
@@ -1378,12 +1461,7 @@ func (r *Relay) handleFileDeleteRequest(dc *ws.DashboardConn, data map[string]an
 
 func (r *Relay) handleFileDeleteResult(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "delete")
 	if !ok {
 		return
 	}
@@ -1393,8 +1471,8 @@ func (r *Relay) handleFileDeleteResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleFileChmodRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "file_chmod_result", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "file_chmod_request"); why != "" {
+		r.dash.SendTo(dc.ID, "file_chmod_result", map[string]any{"error": why})
 		return
 	}
 
@@ -1434,12 +1512,7 @@ func (r *Relay) handleFileChmodRequest(dc *ws.DashboardConn, data map[string]any
 
 func (r *Relay) handleFileChmodResult(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "chmod")
 	if !ok {
 		return
 	}
@@ -1449,8 +1522,8 @@ func (r *Relay) handleFileChmodResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleFileMkdirRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "file_mkdir_result", map[string]any{"ok": false, "error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "file_mkdir_request"); why != "" {
+		r.dash.SendTo(dc.ID, "file_mkdir_result", map[string]any{"ok": false, "error": why})
 		return
 	}
 
@@ -1484,12 +1557,7 @@ func (r *Relay) handleFileMkdirRequest(dc *ws.DashboardConn, data map[string]any
 
 func (r *Relay) handleFileMkdirResult(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "mkdir")
 	if !ok {
 		return
 	}
@@ -1498,8 +1566,8 @@ func (r *Relay) handleFileMkdirResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleFileRenameRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "file_rename_result", map[string]any{"ok": false, "error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "file_rename_request"); why != "" {
+		r.dash.SendTo(dc.ID, "file_rename_result", map[string]any{"ok": false, "error": why})
 		return
 	}
 	if str(data, "newPath") == "" {
@@ -1538,12 +1606,7 @@ func (r *Relay) handleFileRenameRequest(dc *ws.DashboardConn, data map[string]an
 
 func (r *Relay) handleFileRenameResult(clientID string, data map[string]any) {
 	reqID := str(data, "requestId")
-	r.fileMu.Lock()
-	op, ok := r.fileOps[reqID]
-	if ok {
-		delete(r.fileOps, reqID)
-	}
-	r.fileMu.Unlock()
+	op, ok := r.takeFileOp(clientID, reqID, "rename")
 	if !ok {
 		return
 	}
@@ -1554,9 +1617,9 @@ func (r *Relay) handleFileRenameResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleExecRequest(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
+	if why := ws.Refusal(r.store, clientID, "exec_request"); why != "" {
 		r.dash.SendTo(dc.ID, "exec_result", map[string]any{
-			"ok": false, "error": "client offline", "clientId": clientID,
+			"ok": false, "error": why, "clientId": clientID,
 			"requestId": str(data, "requestId"),
 		})
 		return
@@ -1598,8 +1661,8 @@ func (r *Relay) handleExecResult(clientID string, data map[string]any) {
 
 func (r *Relay) handleKioskSet(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "kiosk_set"); why != "" {
+		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": why})
 		return
 	}
 
@@ -1694,8 +1757,8 @@ func (r *Relay) handleKioskStatus(clientID string, data map[string]any) {
 
 func (r *Relay) handleKioskSaveLayout(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "kiosk_save_layout"); why != "" {
+		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": why})
 		return
 	}
 
@@ -1726,8 +1789,8 @@ func (r *Relay) handleKioskSaveLayout(dc *ws.DashboardConn, data map[string]any)
 
 func (r *Relay) handleKioskGetLayouts(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "kiosk_get_layouts"); why != "" {
+		r.dash.SendTo(dc.ID, "kiosk_error", map[string]any{"error": why})
 		return
 	}
 
@@ -1738,8 +1801,8 @@ func (r *Relay) handleKioskGetLayouts(dc *ws.DashboardConn, data map[string]any)
 
 func (r *Relay) handleSwitchVariant(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "variant_error", map[string]any{"error": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "switch_variant"); why != "" {
+		r.dash.SendTo(dc.ID, "variant_error", map[string]any{"error": why})
 		return
 	}
 
@@ -1783,8 +1846,8 @@ func (r *Relay) handleVariantSwitchResult(clientID string, data map[string]any) 
 
 func (r *Relay) handleCheckUpdates(dc *ws.DashboardConn, data map[string]any) {
 	clientID := str(data, "clientId")
-	if clientID == "" || !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "check_updates_error", map[string]any{"message": "client offline"})
+	if why := ws.Refusal(r.store, clientID, "check_updates"); why != "" {
+		r.dash.SendTo(dc.ID, "check_updates_error", map[string]any{"message": why})
 		return
 	}
 
@@ -1839,9 +1902,10 @@ func (r *Relay) handleAdminResult(clientID string, data map[string]any) {
 	token := str(data, "token")
 	if token != "" {
 		r.pendingMu.Lock()
-		ch, ok := r.pendingResults[token]
+		key := pendingKey{clientID, token}
+		ch, ok := r.pendingResults[key]
 		if ok {
-			delete(r.pendingResults, token)
+			delete(r.pendingResults, key)
 		}
 		r.pendingMu.Unlock()
 		if ok {
@@ -1933,12 +1997,7 @@ func (r *Relay) handleShellExit(clientID string, data map[string]any) {
 		}
 	}
 
-	r.shellMu.Lock()
-	sess, ok := r.shellSessions[sessionID]
-	if ok {
-		delete(r.shellSessions, sessionID)
-	}
-	r.shellMu.Unlock()
+	sess, ok := r.endAgentSession(clientID, sessionID)
 	if !ok {
 		return
 	}
@@ -1960,15 +2019,15 @@ func (r *Relay) handleDockerDashboardEvent(dc *ws.DashboardConn, event string, d
 		r.dash.SendTo(dc.ID, "docker_error", map[string]any{"error": "clientId required", "event": event})
 		return
 	}
-	if !r.store.HasClient(clientID) {
-		r.dash.SendTo(dc.ID, "docker_error", map[string]any{"error": "client offline", "clientId": clientID, "event": event})
+	agentCommand := strings.TrimSuffix(event, "_request")
+	if why := ws.Refusal(r.store, clientID, agentCommand); why != "" {
+		r.dash.SendTo(dc.ID, "docker_error", map[string]any{"error": why, "clientId": clientID, "event": event})
 		return
 	}
 
 	payload := copyMap(data)
 	delete(payload, "clientId")
 
-	agentCommand := strings.TrimSuffix(event, "_request")
 	r.sendAs(dc, clientID, agentCommand, payload)
 
 	r.dash.SendTo(dc.ID, event+"_dispatched", map[string]any{

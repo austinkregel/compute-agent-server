@@ -23,9 +23,32 @@ const OfflineRetention = 24 * time.Hour
 // once the cap is reached.
 const MaxOfflineClients = 256
 
+// Access is what this server's own records say about a connection. The zero value allows
+// nothing. What each allows is decided in one place, internal/ws/access.go.
+type Access struct {
+	// SharedSecret is set for a connection made with the secret that machines without a key
+	// of their own have in common.
+	SharedSecret bool
+	// State and Scope are those of the registered machine (pkg/deviceauth). Both are empty
+	// for one that only has the shared secret.
+	State string
+	Scope string
+}
+
 // ClientEntry represents a connected agent in the server's state.
 type ClientEntry struct {
 	Mu sync.Mutex
+
+	Access Access
+	// Closed is set when this connection was replaced or dropped. It counts for nothing from
+	// then on, however long the socket takes to close.
+	Closed bool
+	// StateMu keeps the messages about a change of Access in order. Taken before Mu.
+	StateMu sync.Mutex
+	// SharedSecretPresent is what a machine with its own key says about its configuration,
+	// and SecretNotedAt when that was stored last.
+	SharedSecretPresent bool
+	SecretNotedAt       time.Time
 
 	ClientID string
 	Conn     *websocket.Conn // nil in tests
@@ -103,6 +126,10 @@ type PublicClient struct {
 	// Capabilities is the agent's self-reported capability snapshot, keyed by
 	// capability name. See CapabilityInfo.
 	Capabilities map[string]CapabilityInfo `json:"capabilities,omitempty"`
+	// DeviceState and DeviceScope are what this server allows a machine that is connected
+	// with its own key. They come from Access, never from what the agent reports.
+	DeviceState string `json:"deviceState,omitempty"`
+	DeviceScope string `json:"deviceScope,omitempty"`
 }
 
 // ShellSession tracks an active PTY relay.
@@ -179,7 +206,12 @@ func New() *Store {
 
 // --- Client management ---
 
-// AddClient registers a new agent connection and returns the connection it
+// AddClient registers a connection that was made with the shared secret (see Add).
+func (s *Store) AddClient(clientID string, conn *websocket.Conn) *websocket.Conn {
+	return s.Add(&ClientEntry{ClientID: clientID, Conn: conn, Access: Access{SharedSecret: true}})
+}
+
+// Add registers a new agent connection and returns the connection it
 // superseded, or nil when there was none.
 //
 // A hard power-cut never closes the agent's socket, so the same agent can
@@ -187,7 +219,10 @@ func New() *Store {
 // connection. The caller closes the returned conn to retire that handler;
 // ownership is tracked by connection identity (see RemoveClientConn) so the
 // retiring handler cannot evict this new session on its way out.
-func (s *Store) AddClient(clientID string, conn *websocket.Conn) *websocket.Conn {
+func (s *Store) Add(entry *ClientEntry) *websocket.Conn {
+	clientID, conn := entry.ClientID, entry.Conn
+	entry.LastPong = time.Now()
+	entry.Authenticated = true
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// It is back; drop the offline snapshot so the roster does not list the
@@ -197,14 +232,10 @@ func (s *Store) AddClient(clientID string, conn *websocket.Conn) *websocket.Conn
 	if prev, ok := s.clients[clientID]; ok {
 		prev.Mu.Lock()
 		superseded = prev.Conn
+		prev.Closed = true
 		prev.Mu.Unlock()
 	}
-	s.clients[clientID] = &ClientEntry{
-		ClientID:      clientID,
-		Conn:          conn,
-		LastPong:      time.Now(),
-		Authenticated: true,
-	}
+	s.clients[clientID] = entry
 	if superseded == conn {
 		return nil
 	}
@@ -255,8 +286,11 @@ func (s *Store) removeClientLocked(clientID string) {
 	if e, ok := s.clients[clientID]; ok {
 		e.Mu.Lock()
 		pub := publicClientLocked(e)
+		e.Closed = true
 		e.Mu.Unlock()
 		pub.Connected = false
+		// These can change while it is away; the list of devices has them.
+		pub.DeviceState, pub.DeviceScope = "", ""
 		pub.DisconnectedAt = time.Now().UnixMilli()
 		s.lastSeen[clientID] = pub
 	}
@@ -296,6 +330,16 @@ func (s *Store) forgetLocked(clientID string) {
 	delete(s.alertsCache, clientID)
 	delete(s.kioskStatus, clientID)
 	delete(s.variantStatus, clientID)
+}
+
+// ForgetClient drops all that was kept of an agent that isn't connected any more, for when
+// its name is free for another machine.
+func (s *Store) ForgetClient(clientID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, live := s.clients[clientID]; !live {
+		s.forgetLocked(clientID)
+	}
 }
 
 // HasClient returns true if the client is connected.
@@ -339,7 +383,7 @@ func (s *Store) ClientCount() int {
 // projection is used both for live entries and for the offline snapshot taken
 // at disconnect.
 func publicClientLocked(e *ClientEntry) PublicClient {
-	return PublicClient{
+	pub := PublicClient{
 		ClientID:          e.ClientID,
 		LastPong:          e.LastPong.UnixMilli(),
 		PingRttMs:         e.RttMs,
@@ -356,6 +400,10 @@ func publicClientLocked(e *ClientEntry) PublicClient {
 		DirectPinRequired: e.DirectPinRequired,
 		Capabilities:      e.Capabilities,
 	}
+	if !e.Access.SharedSecret {
+		pub.DeviceState, pub.DeviceScope = e.Access.State, e.Access.Scope
+	}
+	return pub
 }
 
 // PublicClients returns a safe projection of the roster: every connected agent

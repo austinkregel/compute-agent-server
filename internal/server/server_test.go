@@ -28,14 +28,17 @@ func testLogger(t *testing.T) *logging.Logger {
 
 func minimalConfig(t *testing.T) *config.Config {
 	t.Helper()
+	dir := t.TempDir()
 	return &config.Config{
 		Port:                8443,
 		AuthToken:           "test-token",
 		PingIntervalSec:     30,
 		PongTimeoutSec:      90,
 		AgentAuthMaxSkewSec: 600,
-		// server.New treats an unopenable audit log as fatal.
-		AuditLogFile: filepath.Join(t.TempDir(), "audit.jsonl"),
+		// server.New treats an unopenable audit log, database or identity key as fatal.
+		AuditLogFile:    filepath.Join(dir, "audit.jsonl"),
+		DatabaseDSN:     "sqlite://" + filepath.Join(dir, "app.db"),
+		IdentityKeyFile: filepath.Join(dir, "server-identity.key"),
 		Logging: config.LoggingConfig{
 			Level: "error",
 		},

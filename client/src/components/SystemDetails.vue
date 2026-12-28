@@ -81,9 +81,9 @@
             <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">OS Updates</h3>
             <button
               class="text-xs px-2.5 py-1 rounded border border-gray-200 dark:border-gray-600 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-              :disabled="!connected || !clientId"
+              :disabled="!connected || !clientId || !!restriction"
               @click="checkUpdates"
-              title="Request an immediate update check from the agent"
+              :title="restriction ? restriction.reason : 'Request an immediate update check from the agent'"
             >
               Check now
             </button>
@@ -336,7 +336,8 @@
 
 <script setup>
 import { computed, ref } from 'vue';
-import { connected, send } from '../lib/sharedWS.js';
+import { connected, send, clientIds } from '../lib/sharedWS.js';
+import { deviceRestriction } from '../lib/deviceAccess.js';
 import AlertsPanel from './AlertsPanel.vue';
 
 const props = defineProps({
@@ -489,6 +490,7 @@ function batteryHealthClass(b) {
 }
 
 const clientId = computed(() => props.clientId || '');
+const restriction = computed(() => deviceRestriction(clientIds.value.find(c => c.clientId === clientId.value)));
 const updates = computed(() => props.stats?.updates || null);
 
 function checkUpdates() {

@@ -7,6 +7,8 @@ import DockerContainerList from '../components/DockerContainerList.vue';
 import DockerServiceList from '../components/DockerServiceList.vue';
 import DockerNetworkList from '../components/DockerNetworkList.vue';
 import DockerNodeList from '../components/DockerNodeList.vue';
+import DeviceNotice from '../components/DeviceNotice.vue';
+import { deviceRestriction } from '../lib/deviceAccess.js';
 
 const route = useRoute();
 const clientId = computed(() => String(route.params.clientId || ''));
@@ -15,6 +17,8 @@ const isConnected = computed(() => {
   const entry = clientIds.value.find(c => c.clientId === clientId.value);
   return entry?.connected !== false;
 });
+
+const restriction = computed(() => deviceRestriction(clientIds.value.find(c => c.clientId === clientId.value)));
 
 const dockerStatus = computed(() => dockerStatusMap[clientId.value] || null);
 const isSwarmManager = computed(() => {
@@ -31,11 +35,13 @@ const hasDocker = computed(() => clientHasCapability(clientId.value, 'docker') |
       <span class="text-sm text-amber-800 dark:text-amber-300 font-medium">Node offline &mdash; Docker data may be stale and actions are disabled.</span>
     </div>
 
-    <DockerOverview :client-id="clientId" />
+    <DeviceNotice v-if="restriction" :restriction="restriction" />
 
-    <DockerContainerList :client-id="clientId" :is-connected="isConnected" />
+    <DockerOverview :client-id="clientId" :read-only="!!restriction" />
 
-    <template v-if="hasDocker">
+    <DockerContainerList v-if="!restriction" :client-id="clientId" :is-connected="isConnected" />
+
+    <template v-if="hasDocker && !restriction">
       <DockerServiceList v-if="isSwarmManager" :client-id="clientId" :is-connected="isConnected" />
       <DockerNodeList v-if="isSwarmManager" :client-id="clientId" :is-connected="isConnected" />
       <DockerNetworkList :client-id="clientId" :is-connected="isConnected" />

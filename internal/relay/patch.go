@@ -30,8 +30,12 @@ func (r *Relay) handleFilePatchStart(dc *ws.DashboardConn, data map[string]any) 
 			"clientId": clientID, "requestId": reqID, "path": data["path"],
 		})
 	}
-	if clientID == "" || !r.store.HasClient(clientID) {
-		refuse("offline", "client offline")
+	if why := ws.Refusal(r.store, clientID, "file_patch_start"); why != "" {
+		code := "refused"
+		if why == ws.Offline {
+			code = "offline"
+		}
+		refuse(code, why)
 		return
 	}
 	// An agent that doesn't know patches would not answer at all.

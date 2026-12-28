@@ -43,7 +43,16 @@ func Open(dsn string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if err := db.AutoMigrate(&Thread{}, &Message{}); err != nil {
+	if db.Name() == "sqlite" {
+		// SQLite has one writer. Several connections would refuse each other with
+		// "database is locked" instead of waiting.
+		pool, err := db.DB()
+		if err != nil {
+			return nil, fmt.Errorf("open database: %w", err)
+		}
+		pool.SetMaxOpenConns(1)
+	}
+	if err := db.AutoMigrate(&Thread{}, &Message{}, &Device{}, &PairingCode{}, &Setting{}); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
 	return db, nil

@@ -32,7 +32,8 @@ COPY --from=client-build /src/client/dist /app/client/dist
 # certs/ (optional TLS pair — falls back to plain HTTP if absent) are all
 # resolved relative to CWD by the binary itself; mount them here as needed.
 # Without a server-config.json every setting comes from the environment: PORT,
-# AUTH_TOKEN and the OIDC_* variables are then required (internal/config).
+# and the OIDC_* variables are then required (internal/config). data/ also has
+# the registered machines and the server's own key (docs/DEVICES.md).
 VOLUME ["/app/data", "/app/certs"]
 EXPOSE 8443
 # Re-invokes this same binary (--healthcheck) rather than shelling out — the

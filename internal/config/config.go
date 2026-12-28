@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/austinkregel/compute-agent-server/internal/clientaddr"
 )
 
 // Config captures all runtime knobs for the Go server.
@@ -16,7 +18,9 @@ type Config struct {
 	// Source is the file the config was read from, or "environment" without one.
 	Source string `json:"-"`
 
-	Port                        int      `json:"port"`
+	Port int `json:"port"`
+	// AuthToken is the secret that machines without a key of their own have in common. It is
+	// optional: without it, only registered machines can connect (docs/DEVICES.md).
 	AuthToken                   string   `json:"authToken"`
 	LogFile                     string   `json:"logFile"`
 	PingIntervalSec             int      `json:"pingIntervalSec"`
@@ -31,8 +35,7 @@ type Config struct {
 	// (governs exec + admin_run). Managed centrally here, not per-agent.
 	ExecAllowedCommands []string `json:"execAllowedCommands"`
 
-	// DatabaseDSN is the persistence backend for features that need it (SMS
-	// history today). "sqlite://path" or "postgres://..."/"postgresql://...".
+	// DatabaseDSN is where the registered machines and SMS history are kept. "sqlite://path" or "postgres://..."/"postgresql://...".
 	DatabaseDSN string `json:"databaseDsn"`
 	// SMSEncryptionKeyFile stores the AES-256 key used to encrypt SMS bodies
 	// at rest, generated on first run if it doesn't exist (see
@@ -40,6 +43,15 @@ type Config struct {
 	// and backups of the config file — it's the only thing standing between
 	// a DB leak and readable message content.
 	SMSEncryptionKeyFile string `json:"smsEncryptionKeyFile"`
+
+	// IdentityKeyFile is the server's own Ed25519 key, by which registered machines know it.
+	// Made at the first start. Without it no registered machine will talk to this server any
+	// more, and whoever has a copy can pose as this server: back it up, in a safe place.
+	IdentityKeyFile string `json:"identityKeyFile"`
+
+	// TrustedProxies are the networks (CIDR) of the reverse proxies in front of this server.
+	// Only connections from there have their X-Forwarded-For header read. Default none.
+	TrustedProxies []string `json:"trustedProxies"`
 
 	// TLSDomain is the public hostname this server presents on its TLS
 	// listener and registers with Traefik (e.g. monitor.kratos.kregel.dev).
@@ -199,8 +211,8 @@ func (c *Config) Validate() error {
 	if c.Port <= 0 {
 		return errors.New("port is required")
 	}
-	if strings.TrimSpace(c.AuthToken) == "" {
-		return errors.New("authToken is required")
+	if _, err := clientaddr.ParseProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("trustedProxies: %w", err)
 	}
 	if !c.OIDC.Enabled && !c.InsecureAllowUnauthenticated {
 		return errors.New("oidc.enabled is false: the REST API and dashboard would serve with no authentication at all " +
@@ -225,6 +237,7 @@ func (c *Config) Validate() error {
 }
 
 func (c *Config) applyDefaults() {
+	c.AuthToken = strings.TrimSpace(c.AuthToken)
 	if c.LogFile == "" {
 		if c.Logging.FilePath != "" {
 			c.LogFile = c.Logging.FilePath
@@ -270,6 +283,9 @@ func (c *Config) applyDefaults() {
 	if c.SMSEncryptionKeyFile == "" {
 		c.SMSEncryptionKeyFile = defaultSMSKeyPath(c.DatabaseDSN)
 	}
+	if c.IdentityKeyFile == "" {
+		c.IdentityKeyFile = defaultIdentityKeyPath(c.SMSEncryptionKeyFile, c.DatabaseDSN)
+	}
 	if c.AuditLogFile == "" {
 		c.AuditLogFile = filepath.Join(".", "audit.jsonl")
 	}
@@ -296,13 +312,26 @@ func defaultSMSKeyPath(dsn string) string {
 	if _, err := os.Stat(legacySMSKeyPath); err == nil {
 		return legacySMSKeyPath
 	}
-	dir := "data"
+	return filepath.Join(databaseDir(dsn), "sms-encryption.key")
+}
+
+func databaseDir(dsn string) string {
 	if path, ok := strings.CutPrefix(dsn, "sqlite://"); ok {
 		if d := filepath.Dir(path); d != "" && d != "." {
-			dir = d
+			return d
 		}
 	}
-	return filepath.Join(dir, "sms-encryption.key")
+	return "data"
+}
+
+// defaultIdentityKeyPath puts the server's own key beside the SMS key, but never in the
+// working directory with a legacy one: a container loses that with every upgrade.
+func defaultIdentityKeyPath(smsKey, dsn string) string {
+	dir := filepath.Dir(smsKey)
+	if smsKey == legacySMSKeyPath {
+		dir = databaseDir(dsn)
+	}
+	return filepath.Join(dir, "server-identity.key")
 }
 
 func (c *Config) applyEnvOverrides() {
@@ -367,6 +396,17 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("SMS_ENCRYPTION_KEY_FILE"); v != "" {
 		c.SMSEncryptionKeyFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("IDENTITY_KEY_FILE"); v != "" {
+		c.IdentityKeyFile = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("TRUSTED_PROXIES"); v != "" {
+		c.TrustedProxies = nil
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				c.TrustedProxies = append(c.TrustedProxies, p)
+			}
+		}
 	}
 	if v := os.Getenv("TLS_DOMAIN"); v != "" {
 		c.TLSDomain = strings.TrimSpace(v)

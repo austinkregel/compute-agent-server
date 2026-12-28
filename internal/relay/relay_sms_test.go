@@ -109,8 +109,8 @@ func TestHandleAgentEvent_SMSSendResult_ResolvesPendingAndBroadcasts(t *testing.
 	r, md, _ := testRelay(t)
 
 	token := "tok-1"
-	ch := r.RegisterGenericPending(token)
-	defer r.UnregisterGenericPending(token)
+	ch := r.RegisterGenericPending("phone-1", token)
+	defer r.UnregisterGenericPending("phone-1", token)
 
 	msg := makeMsg("sms_send_result", map[string]any{"token": token, "to": "+15551234", "status": "sent"})
 	r.HandleAgentEvent("phone-1", msg)

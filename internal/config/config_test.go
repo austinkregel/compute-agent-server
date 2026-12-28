@@ -175,11 +175,65 @@ func TestLoad_MissingPort(t *testing.T) {
 	}
 }
 
-func TestLoad_MissingAuthToken(t *testing.T) {
-	p := writeTestConfig(t, `{"port": 8443}`)
-	_, err := Load(p)
-	if err == nil {
-		t.Fatal("Load() should fail when authToken is missing")
+// Machines with a key of their own don't need a shared secret.
+func TestLoad_AuthTokenIsOptional(t *testing.T) {
+	for _, token := range []string{``, `, "authToken": ""`, `, "authToken": "  "`} {
+		cfg, err := Load(writeTestConfig(t, `{"port": 8443, "insecureAllowUnauthenticated": true`+token+`}`))
+		if err != nil {
+			t.Fatalf("%s: %v", token, err)
+		}
+		if cfg.AuthToken != "" {
+			t.Errorf("%s: AuthToken = %q; spaces would be a secret that anybody can guess", token, cfg.AuthToken)
+		}
+	}
+}
+
+func TestLoad_IdentityKeyFile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	load := func(more string) string {
+		t.Helper()
+		cfg, err := Load(writeTestConfig(t, `{"port": 8443, "insecureAllowUnauthenticated": true`+more+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.IdentityKeyFile
+	}
+	if got := load(``); got != filepath.Join("data", "server-identity.key") {
+		t.Errorf("default = %q", got)
+	}
+	if got := load(`, "smsEncryptionKeyFile": "/keys/sms.key"`); got != "/keys/server-identity.key" {
+		t.Errorf("beside the SMS key = %q", got)
+	}
+	if got := load(`, "identityKeyFile": "/keys/own.key"`); got != "/keys/own.key" {
+		t.Errorf("configured = %q", got)
+	}
+	// A container loses its working directory with every upgrade.
+	if err := os.WriteFile(legacySMSKeyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := load(`, "databaseDsn": "sqlite:///var/lib/server/app.db"`); got != "/var/lib/server/server-identity.key" {
+		t.Errorf("beside a legacy SMS key = %q", got)
+	}
+	t.Setenv("IDENTITY_KEY_FILE", " /env/own.key ")
+	if got := load(``); got != "/env/own.key" {
+		t.Errorf("from the environment = %q", got)
+	}
+}
+
+func TestLoad_TrustedProxies(t *testing.T) {
+	p := writeTestConfig(t, `{"port": 8443, "insecureAllowUnauthenticated": true, "trustedProxies": ["192.0.2.0/24"]}`)
+	cfg, err := Load(p)
+	if err != nil || len(cfg.TrustedProxies) != 1 || cfg.TrustedProxies[0] != "192.0.2.0/24" {
+		t.Fatalf("%+v, %v", cfg, err)
+	}
+	t.Setenv("TRUSTED_PROXIES", "172.18.0.0/16, 2001:db8::/32")
+	cfg, err = Load(p)
+	if err != nil || strings.Join(cfg.TrustedProxies, " ") != "172.18.0.0/16 2001:db8::/32" {
+		t.Fatalf("%+v, %v", cfg, err)
+	}
+	t.Setenv("TRUSTED_PROXIES", "0.0.0.0/0")
+	if _, err = Load(p); err == nil || !strings.Contains(err.Error(), "trustedProxies") {
+		t.Errorf("everybody is a proxy: %v", err)
 	}
 }
 
@@ -237,7 +291,7 @@ func TestLoad_WithoutFileUsesEnvironment(t *testing.T) {
 }
 
 func TestLoad_WithoutFileStillValidates(t *testing.T) {
-	for _, key := range []string{"PORT", "AUTH_TOKEN", "OIDC_ENABLED", "OIDC_CLIENT_SECRET"} {
+	for _, key := range []string{"PORT", "OIDC_ENABLED", "OIDC_CLIENT_SECRET"} {
 		t.Run(key, func(t *testing.T) {
 			inEmptyDir(t)
 			t.Setenv(key, "")

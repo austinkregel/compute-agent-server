@@ -58,17 +58,19 @@ func handleSwarmCluster(deps Deps) http.HandlerFunc {
 func handleContainerInventory(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		clientID := chi.URLParam(r, "clientId")
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "container_inventory") {
 			return
 		}
 
 		token := fmt.Sprintf("container-inv-%s-%d", clientID, time.Now().UnixMilli())
-		ch := deps.Relay.RegisterGenericPending(token)
-		defer deps.Relay.UnregisterGenericPending(token)
+		ch := deps.Relay.RegisterGenericPending(clientID, token)
+		defer deps.Relay.UnregisterGenericPending(clientID, token)
 
-		ws.SendSignedCommand(deps.Store, clientID, "container_inventory",
-			map[string]any{"token": token}, deps.Log)
+		if !ws.SendSignedCommand(deps.Store, clientID, "container_inventory",
+			map[string]any{"token": token}, deps.Log) {
+			writeNotSent(w)
+			return
+		}
 
 		select {
 		case result := <-ch:
@@ -87,8 +89,7 @@ func handleContainerInventory(deps Deps) http.HandlerFunc {
 func handleContainerLogs(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		clientID := chi.URLParam(r, "clientId")
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "container_logs") {
 			return
 		}
 		containerID := chi.URLParam(r, "containerId")
@@ -103,14 +104,17 @@ func handleContainerLogs(deps Deps) http.HandlerFunc {
 		}
 
 		token := fmt.Sprintf("container-logs-%s-%d", containerID, time.Now().UnixMilli())
-		ch := deps.Relay.RegisterGenericPending(token)
-		defer deps.Relay.UnregisterGenericPending(token)
+		ch := deps.Relay.RegisterGenericPending(clientID, token)
+		defer deps.Relay.UnregisterGenericPending(clientID, token)
 
-		ws.SendSignedCommand(deps.Store, clientID, "container_logs", map[string]any{
+		if !ws.SendSignedCommand(deps.Store, clientID, "container_logs", map[string]any{
 			"containerId": containerID,
 			"tail":        tail,
 			"token":       token,
-		}, deps.Log)
+		}, deps.Log) {
+			writeNotSent(w)
+			return
+		}
 
 		select {
 		case result := <-ch:

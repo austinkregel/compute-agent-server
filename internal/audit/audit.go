@@ -47,6 +47,17 @@ const (
 	TypeAllowlistChange = "allowlist_change"
 	TypeDeviceReport    = "device_report"
 
+	// Machines with a key of their own (internal/devices).
+	TypeDeviceCode       = "device_code"
+	TypeDeviceRegistered = "device_registered"
+	TypeDeviceRefused    = "device_register_refused"
+	TypeDeviceMigrated   = "device_migrated"
+	TypeDeviceApproved   = "device_approved"
+	TypeDeviceScope      = "device_scope_change"
+	TypeDeviceRevoked    = "device_revoked"
+	TypeDeviceDeleted    = "device_deleted"
+	TypeSharedSecret     = "shared_secret_switch"
+
 	// TypeFirstSeen marks the first time a given (subject, network, client)
 	// combination appears: a new account, or a familiar account from an
 	// unfamiliar network, gets its own record rather than blending into
@@ -447,7 +458,8 @@ func Verify(events []Event) VerifyResult {
 }
 
 // RemoteIP extracts the client IP from a request, using the socket address
-// rather than any forwarding header, which is caller-controlled.
+// rather than any forwarding header, which is caller-controlled. Behind a trusted
+// proxy, clientaddr.Middleware has already put the client's address there.
 func RemoteIP(r *http.Request) string {
 	if r == nil {
 		return ""

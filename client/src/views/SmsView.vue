@@ -4,11 +4,15 @@ import { useRoute } from 'vue-router';
 import {
   smsThreadsMap, smsMessagesMap, smsErrorMap,
   fetchSmsThreads, fetchSmsMessages, sendSms,
-  on as onWS,
+  on as onWS, clientIds,
 } from '../lib/sharedWS.js';
+import { deviceRestriction } from '../lib/deviceAccess.js';
+import DeviceNotice from '../components/DeviceNotice.vue';
 
 const route = useRoute();
 const clientId = computed(() => String(route.params.clientId || ''));
+
+const restriction = computed(() => deviceRestriction(clientIds.value.find(c => c.clientId === clientId.value)));
 
 const threads = computed(() => smsThreadsMap[clientId.value] || []);
 const loadError = computed(() => smsErrorMap[clientId.value] || '');
@@ -105,12 +109,14 @@ function formatTs(ts) {
 
 <template>
   <main class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
+    <DeviceNotice v-if="restriction" :restriction="restriction" class="mb-4" />
     <div class="grid grid-cols-1 md:grid-cols-3 gap-4 h-[70vh]">
       <!-- Thread list -->
       <div class="md:col-span-1 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 flex flex-col overflow-hidden">
         <div class="px-4 py-3 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
           <h2 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Conversations</h2>
           <button
+            v-if="!restriction"
             class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
             @click="activeThreadId = null; showNewConversation = true"
           >
@@ -175,7 +181,7 @@ function formatTs(ts) {
             </div>
           </div>
 
-          <div class="p-3 border-t border-gray-200 dark:border-gray-700">
+          <div v-if="!restriction" class="p-3 border-t border-gray-200 dark:border-gray-700">
             <div v-if="sendError" class="text-xs text-red-600 dark:text-red-400 mb-2">{{ sendError }}</div>
             <form class="flex gap-2" @submit.prevent="handleSend">
               <input
