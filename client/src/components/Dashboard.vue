@@ -54,6 +54,7 @@
           <div class="text-2xl font-bold mb-1" :class="batteryHealthColor">{{ batteryPrimary }}</div>
           <div class="text-xs text-gray-500 dark:text-gray-400 mb-3 truncate">{{ batterySubtitle }}</div>
           <BatterySparkline :data="batterySeries" :width="200" :height="32" :min="0" :max="100" :label="`Battery level trend for ${activeClient.clientId}`" />
+          <div v-if="sleepLine" class="text-xs text-gray-500 dark:text-gray-400 mt-2">{{ sleepLine }}</div>
         </div>
 
         <div v-else class="rounded-lg bg-white dark:bg-gray-800 p-5">
@@ -85,6 +86,7 @@ import CpuSparkline from './CpuSparkline.vue';
 import MemorySparkline from './MemorySparkline.vue';
 import BatterySparkline from './BatterySparkline.vue';
 import SystemDetails from './SystemDetails.vue';
+import { lastSleepLine } from '../lib/sleep.js';
 
 const props = defineProps({ selectedClient: { type: String, default: '' } });
 
@@ -252,6 +254,8 @@ const batteryHealthColor = computed(() => {
   if (b.percent > 20) return 'text-yellow-600 dark:text-yellow-400';
   return 'text-red-600 dark:text-red-400';
 });
+
+const sleepLine = computed(() => lastSleepLine(currentStats.value?.sleep));
 
 // --- Updates Hero (fallback for 4th card) ---
 const updatesData = computed(() => currentStats.value?.updates || null);

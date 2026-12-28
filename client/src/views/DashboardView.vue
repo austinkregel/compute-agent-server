@@ -1,6 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
+import { clientIds } from '../lib/sharedWS.js';
+import { deviceRestriction } from '../lib/deviceAccess.js';
+import DeviceNotice from '../components/DeviceNotice.vue';
 
 import Dashboard from '../components/Dashboard.vue';
 import CronEditor from '../components/CronEditor.vue';
@@ -10,10 +13,13 @@ const route = useRoute();
 const clientId = computed(() => String(route.params.clientId || ''));
 const showCron = ref(false);
 const showUpdateLog = ref(false);
+const restriction = computed(() => deviceRestriction(clientIds.value.find(c => c.clientId === clientId.value)));
 </script>
 
 <template>
   <main class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-4">
+    <DeviceNotice v-if="restriction" :restriction="restriction" />
+
     <Dashboard :selected-client="clientId" />
 
     <!-- Tools -->
@@ -26,7 +32,8 @@ const showUpdateLog = ref(false);
           </svg>
         </button>
         <div v-if="showCron" class="px-5 pb-5">
-          <CronEditor :scope-client="clientId" />
+          <p v-if="restriction" class="text-sm text-gray-500 dark:text-gray-400">Not available. {{ restriction.reason }}</p>
+          <CronEditor v-else :scope-client="clientId" />
         </div>
       </div>
 

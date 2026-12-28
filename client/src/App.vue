@@ -5,10 +5,18 @@ import ClientDropdown from './components/ClientDropdown.vue';
 import ClientSwitchPalette from './components/ClientSwitchPalette.vue';
 import { clientIds, connected, ensureClientStatsLoaded, clientHasCapability } from './lib/sharedWS.js';
 import { isAuthenticated, isAdmin, user, logout, checkAuth } from './lib/auth.js';
+import { watchDevices, forgetDevices, pendingCount, loadError as devicesError } from './lib/devicesStore.js';
+import { blockedPage } from './lib/deviceAccess.js';
+import DeviceNotice from './components/DeviceNotice.vue';
 
 const route = useRoute();
 const router = useRouter();
 const selectedClient = ref(String(route.params.clientId || ''));
+
+watch(isAdmin, (admin) => (admin ? watchDevices() : forgetDevices()), { immediate: true });
+
+// A page that only sends commands is replaced by the reason it can't.
+const blocked = computed(() => blockedPage(route.path, clientIds.value.find(c => c.clientId === String(route.params.clientId || ''))));
 
 // Disconnected nodes remain in clientIds with connected: false,
 // so the selection stays valid even when the node goes offline.
@@ -75,8 +83,8 @@ function tabClass(active) {
     <!-- Header -->
   <header class="shadow-sm border-b border-gray-200" :class="dark ? 'bg-gray-800 border-gray-700' : 'bg-white'">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div class="flex justify-between items-center h-16">
-          <div class="flex items-center space-x-4">
+        <div class="flex flex-wrap justify-between items-center gap-y-2 py-2 min-h-16">
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
             <router-link to="/" class="text-xl font-semibold hover:opacity-80 transition-opacity" :class="dark ? 'text-gray-100':'text-gray-900'">Compute Agent</router-link>
             <router-link
               to="/fleet"
@@ -106,6 +114,21 @@ function tabClass(active) {
             >Audit</router-link>
             <router-link
               v-if="isAdmin"
+              to="/admin/devices"
+              class="px-2.5 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap"
+              :class="route.path === '/admin/devices'
+                ? 'bg-gray-900 text-white border-gray-900 dark:bg-gray-100 dark:text-gray-900 dark:border-gray-100'
+                : 'bg-transparent text-gray-600 border-transparent hover:text-gray-900 hover:bg-gray-100 dark:text-gray-400 dark:hover:text-gray-100 dark:hover:bg-gray-700'"
+            >Devices<span
+                v-if="devicesError"
+                class="ml-1 inline-flex justify-center min-w-4 px-1 rounded-full bg-red-600 text-white"
+                title="The device list could not be loaded"
+              ><span aria-hidden="true">!</span><span class="sr-only">(list could not be loaded)</span></span><span
+                v-else-if="pendingCount"
+                class="ml-1 inline-flex justify-center min-w-4 px-1 rounded-full bg-amber-500 text-gray-900"
+              >{{ pendingCount }}<span class="sr-only"> waiting for approval</span></span></router-link>
+            <router-link
+              v-if="isAdmin"
               to="/admin/reports"
               class="px-2.5 py-1 rounded text-xs font-medium border transition-colors"
               :class="route.path.startsWith('/admin/reports')
@@ -114,7 +137,7 @@ function tabClass(active) {
             >Reports</router-link>
             <ClientDropdown v-model="selectedClient" :clients="clientIds" />
           </div>
-          <div class="flex items-center space-x-4" id="header-meta">
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2" id="header-meta">
             <button type="button" @click="toggleDark" class="px-2 py-1 rounded text-xs font-medium focus:outline-none transition-colors"
               :class="dark ? 'bg-gray-700 text-gray-200 hover:bg-gray-600' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'">
               {{ dark ? 'Light Mode' : 'Dark Mode' }}
@@ -168,7 +191,10 @@ function tabClass(active) {
 
     <!-- Main Content -->
     <div class="overflow-y-auto overflow-x-hidden max-w-screen w-full h-full" style="max-height: calc(100vh - 64px);">
-      <router-view />
+      <div v-if="blocked" class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
+        <DeviceNotice :restriction="blocked" />
+      </div>
+      <router-view v-else />
     </div>
 
     <!-- Client Switch Command Palette (Ctrl+K / Cmd+K) -->

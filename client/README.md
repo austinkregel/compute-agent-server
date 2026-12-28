@@ -44,7 +44,12 @@ rules independently on REST routes and per dashboard event.
 
 - `src/views/` — route-level pages
 - `src/components/` — the widgets those pages compose
-- `src/lib/` — `sharedWS.js` (connection and state), `auth.js` (session), `clientNav.js` (pure path/keyboard helpers)
+- `src/lib/` — `sharedWS.js` (connection and state), `auth.js` (session), `clientNav.js` (pure path/keyboard helpers),
+  `devices.js` / `devicesStore.js` (the admin-only Devices page), `deviceAccess.js` (what a machine may be sent),
+  `sleep.js` (the battery card's sleep line)
+
+A machine with its own key carries `deviceState` and `deviceScope` in the client list. Anything that sends a
+command goes through `deviceRestriction()`, so a machine that is not approved with full access offers none.
 - `src/assets/tailwind.css` — the style entry point
 
 Tailwind 4 is wired as a Vite plugin (`@tailwindcss/vite`) with the CSS-first

@@ -8,6 +8,7 @@ import ClientStatusBadge from './ClientStatusBadge.vue';
 import CpuSparkline from './CpuSparkline.vue';
 import MemorySparkline from './MemorySparkline.vue';
 import OSAvatar from './OSAvatar.vue';
+import { deviceRestriction } from '../lib/deviceAccess.js';
 import { statsHistory } from '../lib/sharedWS.js';
 
 // Compute client dashboard route
@@ -55,6 +56,7 @@ const clients = computed(() => {
       // Undefined for callers/servers that don't report it; only an explicit
       // false means "socket is down".
       connected: otherdata.connected,
+      restriction: deviceRestriction(otherdata),
       updates: stats.updates || null,
       restartRequired: !!stats?.updates?.restartRequired,
       cpuSeries: tail(history).map(s => s.load?.['1m'] ?? 0),
@@ -103,6 +105,11 @@ const clients = computed(() => {
                   >
                     {{ client.name }}
                   </RouterLink>
+                  <span
+                    v-if="client.restriction"
+                    class="inline-block px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+                    :title="client.restriction.reason"
+                  >{{ client.restriction.label }}</span>
                   <div class="text-xs text-gray-500 dark:text-gray-400 font-mono truncate">
                     <span>{{ client.hostname || client.id }}</span>
                     <span v-if="client.platform" class="mx-1">·</span>

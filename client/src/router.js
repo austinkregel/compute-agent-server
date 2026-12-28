@@ -17,6 +17,7 @@ import StackDetailView from './views/StackDetailView.vue';
 import EnvGroupsView from './views/EnvGroupsView.vue';
 import ListOfConnectedClients from './components/ListOfConnectedClients.vue';
 import LoginPage from './components/LoginPage.vue';
+import DevicesView from './views/DevicesView.vue';
 
 const router = createRouter({
   history: createWebHistory(),
@@ -59,6 +60,11 @@ const router = createRouter({
     {
       path: '/admin/audit',
       component: AuditView,
+      meta: { requiresAuth: true, requiresAdmin: true }
+    },
+    {
+      path: '/admin/devices',
+      component: DevicesView,
       meta: { requiresAuth: true, requiresAdmin: true }
     },
     {

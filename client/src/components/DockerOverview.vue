@@ -3,7 +3,9 @@ import { computed, ref } from 'vue';
 import { dockerStatusMap, clientHasCapability, send, on } from '../lib/sharedWS.js';
 
 const props = defineProps({
-  clientId: { type: String, required: true }
+  clientId: { type: String, required: true },
+  // The server would refuse the swarm commands.
+  readOnly: { type: Boolean, default: false }
 });
 
 const dockerStatus = computed(() => dockerStatusMap[props.clientId] || null);
@@ -125,7 +127,7 @@ on('swarm_leave_result', (msg) => {
             </span>
             <span v-else class="ml-1 text-gray-400">Inactive</span>
           </div>
-          <div class="flex gap-1.5">
+          <div v-if="!readOnly" class="flex gap-1.5">
             <template v-if="!isSwarmActive">
               <button @click="showSwarmInit = true" class="px-2 py-1 text-xs rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors">Init</button>
               <button @click="showSwarmJoin = true" class="px-2 py-1 text-xs rounded bg-gray-600 text-white hover:bg-gray-700 transition-colors">Join</button>
