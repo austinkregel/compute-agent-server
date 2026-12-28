@@ -7,7 +7,7 @@
     <div class="flex items-center gap-2">
       <button @click="reload" type="button" class="px-3 py-1.5 text-xs rounded-md bg-gray-200 hover:bg-gray-300 text-gray-800 dark:bg-gray-700 dark:hover:bg-gray-600 dark:text-gray-100 transition-colors" :disabled="loading">{{ loading? 'Loading...':'Reload' }}</button>
       <button @click="validate" type="button" class="px-3 py-1.5 text-xs rounded-md bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50 transition-colors" :disabled="loading">Validate</button>
-      <button @click="save" type="button" class="px-3 py-1.5 text-xs rounded-md bg-green-600 hover:bg-green-700 text-white disabled:opacity-50 transition-colors" :disabled="loading || !dirty">Save</button>
+      <button @click="save" type="button" class="px-3 py-1.5 text-xs rounded-md bg-green-600 hover:bg-green-700 text-white disabled:opacity-50 transition-colors" :disabled="loading || !loaded || !dirty">Save</button>
     </div>
     <textarea v-model="content" @input="onInput" rows="10" class="w-full font-mono text-xs rounded-md border border-gray-300 dark:border-gray-600 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 dark:bg-gray-900 dark:text-gray-100 p-3" placeholder="# Example: Prune logs at 3:05 daily
 5 3 * * * /usr/local/bin/prune-logs >> /var/log/prune-logs.log 2>&1"></textarea>
@@ -25,6 +25,7 @@
 </template>
 <script setup>
 import { ref, watch, computed } from 'vue';
+import { loadCrontab, saveCrontab } from '../lib/cron.js';
 
 // Props: allow parent to specify scope (local/server or a client)
 const props = defineProps({
@@ -37,6 +38,7 @@ const cronScopeHint = ref('');
 const content = ref('');
 const original = ref('');
 const loading = ref(false);
+const loaded = ref(false); // what is shown was read from this scope; saving anything else would erase its jobs
 const errors = ref([]); // {line,error}
 const message = ref('');
 const messageType = ref('info');
@@ -55,19 +57,21 @@ function updateStats(){
 }
 
 async function reload(){
-  loading.value = true; errors.value=[]; setMessage('');
+  const client = props.scopeClient;
+  loading.value = true; loaded.value = false; errors.value=[]; setMessage('');
   try {
-    const url = props.scopeClient ? `/api/client/${encodeURIComponent(props.scopeClient)}/cron` : '/api/cron';
-    const res = await fetch(url);
-    if(!res.ok) throw new Error('Failed to load crontab');
-    const data = await res.json();
-    content.value = data.crontab || '';
-    original.value = content.value;
+    const text = await loadCrontab(client);
+    if (client !== props.scopeClient) return;
+    content.value = original.value = text;
+    loaded.value = true;
     updateStats();
   } catch (e) {
-    setMessage('Could not load crontab','error');
+    if (client !== props.scopeClient) return;
+    content.value = original.value = '';
+    updateStats();
+    setMessage(`Could not load crontab: ${e.message}`,'error');
     emit('error', e);
-  } finally { loading.value=false; }
+  } finally { if (client === props.scopeClient) loading.value=false; }
 }
 
 async function validate(){
@@ -83,15 +87,17 @@ async function validate(){
 }
 
 async function save(){
-  loading.value = true; setMessage('');
+  const client = props.scopeClient;
+  const text = content.value;
+  loading.value = true; errors.value=[]; setMessage('');
   try {
-    const res = await fetch('/api/cron', { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ crontab: content.value }) });
-    const data = await res.json();
-    if(!res.ok){ errors.value = data.details || []; setMessage('Save failed','error'); emit('error', data); }
-    else { original.value = content.value; updateStats(); setMessage('Crontab updated','success'); emit('saved'); }
+    await saveCrontab(client, text);
+    if (client !== props.scopeClient) return;
+    original.value = text; updateStats(); setMessage('Crontab updated','success'); emit('saved');
   } catch (e) {
-    setMessage('Save error','error'); emit('error', e);
-  } finally { loading.value=false; }
+    if (client !== props.scopeClient) return;
+    errors.value = e.details || []; setMessage(`Save failed: ${e.message}`,'error'); emit('error', e);
+  } finally { if (client === props.scopeClient) loading.value=false; }
 }
 
 function onInput(){ updateStats(); }
