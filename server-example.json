@@ -1,6 +1,7 @@
 {
   "port": 8443,
-  "authToken": "your.auth.token",
+  "identityKeyFile": "data/server-identity.key",
+  "trustedProxies": [],
   "dbFile": "server.db",
   "logFile": "server.log",
   "pingIntervalSec": 30,

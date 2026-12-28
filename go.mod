@@ -3,7 +3,7 @@ module github.com/austinkregel/compute-agent-server
 go 1.25.0
 
 require (
-	github.com/austinkregel/compute-agent v0.0.47
+	github.com/austinkregel/compute-agent v0.0.61-0.20261228161141-3c9ca6a9e8af
 	github.com/coreos/go-oidc/v3 v3.17.0
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/glebarez/sqlite v1.11.0

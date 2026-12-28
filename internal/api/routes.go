@@ -22,6 +22,8 @@ import (
 	"github.com/austinkregel/compute-agent-server/internal/auth"
 	"github.com/austinkregel/compute-agent-server/internal/config"
 	"github.com/austinkregel/compute-agent-server/internal/database"
+	"github.com/austinkregel/compute-agent-server/internal/devices"
+	"github.com/austinkregel/compute-agent-server/internal/ratelimit"
 	"github.com/austinkregel/compute-agent-server/internal/relay"
 	"github.com/austinkregel/compute-agent-server/internal/reports"
 	"github.com/austinkregel/compute-agent-server/internal/state"
@@ -64,6 +66,11 @@ type Deps struct {
 	// Reports keeps the diagnostics reports devices send. Nil when its directory
 	// couldn't be opened (see server.New): the endpoint then answers 503.
 	Reports *reports.Store
+
+	// Devices are the machines with a key of their own (internal/devices).
+	Devices *devices.Registry
+	// RegisterAttempts limits registrations. Nil means the usual limits.
+	RegisterAttempts *ratelimit.Limiter
 }
 
 // DenyAll is the middleware installed when no authentication or authorization
@@ -102,7 +109,10 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 	r.Use(NormalizeSlashes)
 	r.Use(JSONContentType)
 	// 1 MB, matching Node.js express.json limit
-	r.Use(LimitBody(1<<20, map[string]int64{deviceReportsPath: reports.MaxBytes}))
+	r.Use(LimitBody(1<<20, map[string]int64{
+		deviceReportsPath:  reports.MaxBytes,
+		deviceRegisterPath: maxRegistration,
+	}))
 
 	// Public: auth status (no auth required)
 	if deps.AuthStatusHandler != nil {
@@ -115,6 +125,12 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 	// it is reachable by anything that can reach the port. Zero connected
 	// agents is healthy, and the optional SMS database is not a health input.
 	r.Get("/healthz", handleHealthz)
+
+	// A machine registers with a pairing code; nobody is signed in on it.
+	if deps.RegisterAttempts == nil {
+		deps.RegisterAttempts = ratelimit.New(time.Minute, registerPerAddress, registerOverall, time.Now)
+	}
+	r.Post(deviceRegisterPath, needDevices(deps, handleDeviceRegister(deps, deps.RegisterAttempts)))
 
 	// Protected API routes
 	api := r.Group(func(r chi.Router) {
@@ -129,6 +145,9 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 
 		// Diagnostics reports from people's devices
 		r.Post(deviceReportsPath, handleDeviceReport(deps))
+
+		// Pairing codes. The handler asks for the admin role itself, for some of them.
+		r.Post(devicesPath+"/codes", needDevices(deps, handleDeviceCode(deps)))
 
 		// Admin-gated routes: in addition to authentication, these require the
 		// admin role when deps.AdminMiddleware is set (M2). Mutating the exec
@@ -149,6 +168,13 @@ func NewRouter(deps Deps, authMiddleware func(http.Handler) http.Handler) chi.Ro
 			// logs. Anybody signed in may send one (above).
 			r.Get(deviceReportsPath, handleDeviceReportList(deps))
 			r.Get(deviceReportsPath+"/{name}", handleDeviceReportRead(deps))
+
+			// Machines with a key of their own
+			r.Get(devicesPath, needDevices(deps, handleDeviceList(deps)))
+			r.Post(devicesPath+"/{clientId}/approve", needDevices(deps, handleDeviceApprove(deps)))
+			r.Post(devicesPath+"/{clientId}/revoke", needDevices(deps, handleDeviceRevoke(deps)))
+			r.Delete(devicesPath+"/{clientId}", needDevices(deps, handleDeviceDelete(deps)))
+			r.Put(devicesPath+"/shared-secret", needDevices(deps, handleSharedSecret(deps)))
 
 			// Canonical command allowlist (pushed to all agents on change + on connect)
 			r.Get("/api/server/exec-allowlist", handleExecAllowlistGet(deps))
@@ -357,8 +383,7 @@ func handleRestart(deps Deps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "clientId required in body"})
 			return
 		}
-		if !deps.Store.HasClient(body.ClientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, body.ClientID, "admin_run") {
 			return
 		}
 		deps.Log.Info("restart request forwarded", "clientId", body.ClientID)
@@ -379,8 +404,7 @@ func handleShutdown(deps Deps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "clientId required in body"})
 			return
 		}
-		if !deps.Store.HasClient(body.ClientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, body.ClientID, "admin_run") {
 			return
 		}
 		deps.Log.Info("shutdown request forwarded", "clientId", body.ClientID)
@@ -414,8 +438,7 @@ func handleKeysResync(deps Deps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid githubUser"})
 			return
 		}
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "sync_keys") {
 			return
 		}
 		deps.Log.Info("dispatching GitHub key sync", "clientId", clientID, "githubUser", user)
@@ -715,17 +738,19 @@ func handleWebhook(deps Deps) http.HandlerFunc {
 func handleRemoteCronGet(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		clientID := chi.URLParam(r, "clientId")
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "admin_run") {
 			return
 		}
 
 		token := fmt.Sprintf("cron-get-%s-%d", clientID, time.Now().UnixMilli())
-		ch := deps.Relay.RegisterPendingResult(token)
-		defer deps.Relay.UnregisterPendingResult(token)
+		ch := deps.Relay.RegisterPendingResult(clientID, token)
+		defer deps.Relay.UnregisterPendingResult(clientID, token)
 
-		ws.SendSignedCommand(deps.Store, clientID, "admin_run",
-			map[string]any{"token": token, "cmd": map[string]any{"command": "crontab -l"}}, deps.Log)
+		if !ws.SendSignedCommand(deps.Store, clientID, "admin_run",
+			map[string]any{"token": token, "cmd": map[string]any{"command": "crontab -l"}}, deps.Log) {
+			writeNotSent(w)
+			return
+		}
 
 		select {
 		case res := <-ch:
@@ -761,19 +786,21 @@ func handleRemoteCronPut(deps Deps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "validation_failed", "details": errs})
 			return
 		}
-		if !deps.Store.HasClient(clientID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "client offline"})
+		if !available(w, deps, clientID, "admin_run") {
 			return
 		}
 
 		b64 := base64.StdEncoding.EncodeToString([]byte(body.Crontab))
 		remoteCmd := fmt.Sprintf("echo %s | base64 -d | crontab -", b64)
 		token := fmt.Sprintf("cron-set-%s-%d", clientID, time.Now().UnixMilli())
-		ch := deps.Relay.RegisterPendingResult(token)
-		defer deps.Relay.UnregisterPendingResult(token)
+		ch := deps.Relay.RegisterPendingResult(clientID, token)
+		defer deps.Relay.UnregisterPendingResult(clientID, token)
 
-		ws.SendSignedCommand(deps.Store, clientID, "admin_run",
-			map[string]any{"token": token, "cmd": map[string]any{"command": remoteCmd, "timeoutSec": 6}}, deps.Log)
+		if !ws.SendSignedCommand(deps.Store, clientID, "admin_run",
+			map[string]any{"token": token, "cmd": map[string]any{"command": remoteCmd, "timeoutSec": 6}}, deps.Log) {
+			writeNotSent(w)
+			return
+		}
 
 		select {
 		case res := <-ch:
@@ -795,6 +822,24 @@ func handleRemoteCronPut(deps Deps) http.HandlerFunc {
 }
 
 // --- Helpers ---
+
+// available answers the request, and returns false, when a machine can't be sent a command.
+func available(w http.ResponseWriter, deps Deps, clientID, event string) bool {
+	switch why := ws.Refusal(deps.Store, clientID, event); why {
+	case "":
+		return true
+	case ws.Offline:
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": why})
+	default:
+		writeJSON(w, http.StatusConflict, map[string]any{"error": why})
+	}
+	return false
+}
+
+// writeNotSent answers when a command that has a result didn't go out: none will come.
+func writeNotSent(w http.ResponseWriter) {
+	writeJSON(w, http.StatusBadGateway, map[string]any{"error": "the command could not be sent to the machine"})
+}
 
 func strVal(m map[string]any, key, fallback string) string {
 	if v, ok := m[key].(string); ok && v != "" {

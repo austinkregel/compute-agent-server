@@ -19,6 +19,7 @@ var (
 	ErrBadTimestamp    = errors.New("invalid or missing timestamp")
 	ErrStaleTimestamp  = errors.New("timestamp outside allowed skew window")
 	ErrBadSignature    = errors.New("invalid HMAC signature")
+	ErrNoSecret        = errors.New("no shared secret is configured")
 )
 
 // MaxClientIDLength is the maximum allowed clientId length.
@@ -34,6 +35,10 @@ type AgentHandshake struct {
 // ValidateAgentHandshake verifies an agent's HMAC authentication.
 // authToken is the shared secret, maxSkew is the allowed clock difference.
 func ValidateAgentHandshake(h AgentHandshake, authToken string, maxSkew time.Duration) error {
+	// Anybody can sign with an empty secret.
+	if authToken == "" {
+		return ErrNoSecret
+	}
 	if h.ClientID == "" || h.Sig == "" {
 		return ErrMissingParams
 	}

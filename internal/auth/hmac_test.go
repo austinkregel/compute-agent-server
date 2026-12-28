@@ -120,3 +120,12 @@ func TestParseHandshakeParams_BadTs(t *testing.T) {
 		t.Errorf("error = %v, want ErrBadTimestamp", err)
 	}
 }
+
+// Anybody can sign with an empty secret, so without one there is no good signature.
+func TestValidateAgentHandshake_EmptySecret(t *testing.T) {
+	ts := time.Now().UnixMilli()
+	h := AgentHandshake{ClientID: "attic-pc", Ts: ts, Sig: computeTestSig("attic-pc", ts, "")}
+	if err := ValidateAgentHandshake(h, "", time.Minute); err != ErrNoSecret {
+		t.Errorf("err = %v, want ErrNoSecret", err)
+	}
+}

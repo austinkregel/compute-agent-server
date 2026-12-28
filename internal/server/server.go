@@ -17,8 +17,10 @@ import (
 	"github.com/austinkregel/compute-agent-server/internal/audit"
 	"github.com/austinkregel/compute-agent-server/internal/auth"
 	servercli "github.com/austinkregel/compute-agent-server/internal/cli"
+	"github.com/austinkregel/compute-agent-server/internal/clientaddr"
 	"github.com/austinkregel/compute-agent-server/internal/config"
 	"github.com/austinkregel/compute-agent-server/internal/database"
+	"github.com/austinkregel/compute-agent-server/internal/devices"
 	"github.com/austinkregel/compute-agent-server/internal/heartbeat"
 	"github.com/austinkregel/compute-agent-server/internal/relay"
 	"github.com/austinkregel/compute-agent-server/internal/reports"
@@ -46,6 +48,7 @@ type Server struct {
 	sms        *database.SMSStore
 	audit      *audit.Logger
 	reports    *reports.Store
+	devices    *devices.Registry
 
 	// EnableCLI controls whether the interactive CLI runs. Defaults to true.
 	EnableCLI bool
@@ -103,12 +106,24 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 	}
 	s.allowlist = allowlist.New(allowlistPath, cfg.ExecAllowedCommands, log)
 
-	// Database (currently only backs SMS history). Non-fatal if it fails to
-	// open — SMS is an optional phone-agent feature, not core to the rest of
-	// the control plane, so the server still starts without it and logs why.
-	if db, err := database.Open(cfg.DatabaseDSN); err != nil {
-		log.Error("database unavailable; SMS history will not be persisted", "dsn", cfg.DatabaseDSN, "error", err)
-	} else if key, err := database.LoadOrCreateKey(cfg.SMSEncryptionKeyFile); err != nil {
+	// The registered machines, and this server's own key. Fatal if either can't be opened:
+	// without them nobody could tell which machine is which, or revoke one.
+	db, err := database.Open(cfg.DatabaseDSN)
+	if err != nil {
+		return nil, fmt.Errorf("the database of registered machines can't be opened: %w", err)
+	}
+	s.devices, err = devices.Open(db, cfg.IdentityKeyFile, cfg.AuthToken != "", time.Now)
+	if err != nil {
+		return nil, fmt.Errorf("machine identities: %w", err)
+	}
+	if _, accepted := s.devices.SharedSecret(); accepted {
+		log.Warn("machines can still connect with the shared secret (authToken), which doesn't tell them apart; " +
+			"once all have a key of their own, turn it off on the dashboard and remove authToken (docs/DEVICES.md)")
+	}
+
+	// SMS history. Non-fatal if its key can't be read — SMS is an optional phone-agent
+	// feature, so the server still starts without it and logs why.
+	if key, err := database.LoadOrCreateKey(cfg.SMSEncryptionKeyFile); err != nil {
 		log.Error("sms encryption key unavailable; SMS history will not be persisted", "error", err)
 	} else {
 		s.sms = database.NewSMSStore(db, key)
@@ -125,6 +140,7 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 	// Agent handler
 	maxSkew := time.Duration(cfg.AgentAuthMaxSkewSec) * time.Second
 	s.agents = ws.NewAgentHandler(store, log, cfg.AuthToken, maxSkew)
+	s.agents.SetDevices(s.devices)
 
 	// Dashboard handler
 	s.dashboard = ws.NewDashboardHandler(store, log, s.oidc, cfg.DashboardAllowedOrigins)
@@ -139,14 +155,32 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 		s.relayer.SetSMSStore(s.sms)
 	}
 
+	// Push the canonical command allowlist to an agent.
+	pushAllowlist := func(clientID string) {
+		if ws.Refusal(store, clientID, "exec_allowlist") != "" {
+			// It runs no commands. It gets the list when it is allowed to.
+			return
+		}
+		ws.SendSignedCommand(store, clientID, "exec_allowlist",
+			map[string]any{"commands": s.allowlist.Commands()}, log)
+	}
+	devicesChanged := func() {
+		s.dashboard.Broadcast("devices_changed", map[string]any{})
+		// It has the state and scope of the connected ones.
+		s.dashboard.BroadcastClientList()
+	}
+	s.devices.SetOnChange(devicesChanged)
+
 	// Wire agent callbacks
+	s.agents.OnAllowed = pushAllowlist
+	s.agents.OnRestricted = func(clientID string) {
+		s.relayer.EndSessions(clientID, "this machine may not be controlled any more")
+	}
 	s.agents.OnConnect = func(clientID string) {
 		// Also when this connection took the place of one that never closed.
 		s.relayer.DetachTerminals(clientID)
-		s.dashboard.BroadcastClientList()
-		// Push the canonical command allowlist to the freshly-connected agent.
-		ws.SendSignedCommand(store, clientID, "exec_allowlist",
-			map[string]any{"commands": s.allowlist.Commands()}, log)
+		devicesChanged()
+		pushAllowlist(clientID)
 	}
 	// Backstop for a half-open socket: an agent that vanishes without closing
 	// its connection (power-cut, dead link) otherwise leaves its handler parked
@@ -156,7 +190,7 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 
 	s.agents.OnDisconnect = func(clientID string) {
 		s.relayer.DetachTerminals(clientID)
-		s.dashboard.BroadcastClientList()
+		devicesChanged()
 	}
 	s.agents.OnMetadataChanged = func(clientID string) {
 		s.dashboard.BroadcastClientList()
@@ -231,7 +265,11 @@ func New(ctx context.Context, cfg *config.Config, log *logging.Logger) (*Server,
 	}
 
 	// Build HTTP handler
-	handler := s.buildHandler()
+	proxies, err := clientaddr.ParseProxies(cfg.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("trustedProxies: %w", err)
+	}
+	handler := clientaddr.Middleware(proxies, s.buildHandler())
 
 	s.httpServer = &http.Server{
 		Handler: handler,
@@ -330,6 +368,20 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
+	// Forget machines that nobody approved and that don't come back.
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			s.sweepDevices()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
 	s.log.Info("server listening", "addr", addr)
 
 	// Start CLI in background (if enabled and stdin is available)
@@ -375,6 +427,21 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) sweepDevices() {
+	gone, err := s.devices.Sweep(s.store.HasClient)
+	if err != nil {
+		s.log.Error("old pending machines not removed", "error", err)
+	}
+	for _, d := range gone {
+		s.log.Info("pending machine forgotten", "clientId", d.ClientID)
+		s.audit.Emit(audit.Event{
+			Type: audit.TypeDeviceDeleted, Outcome: audit.OutcomeAllow,
+			Actor: ws.ActorSystem, ClientID: d.ClientID,
+			Detail: map[string]any{"reason": "never approved, and not seen for a week"},
+		})
+	}
+}
+
 // buildHandler creates the combined HTTP handler (API + WebSocket + SPA).
 func (s *Server) buildHandler() http.Handler {
 	mux := chi.NewMux()
@@ -400,6 +467,7 @@ func (s *Server) buildHandler() http.Handler {
 		Audit:     s.audit,
 		AuditPath: s.cfg.AuditLogFile,
 		Reports:   s.reports,
+		Devices:   s.devices,
 		StartTime: time.Now(),
 	}
 	if s.oidc == nil && s.cfg.InsecureAllowUnauthenticated {

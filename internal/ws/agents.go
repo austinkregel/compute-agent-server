@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 
 	"github.com/austinkregel/compute-agent-server/internal/audit"
 	"github.com/austinkregel/compute-agent-server/internal/auth"
+	"github.com/austinkregel/compute-agent-server/internal/devices"
+	"github.com/austinkregel/compute-agent-server/internal/ratelimit"
 	"github.com/austinkregel/compute-agent-server/internal/state"
 	"github.com/austinkregel/compute-agent/pkg/cmdsig"
 	"github.com/austinkregel/compute-agent/pkg/logging"
@@ -29,6 +32,20 @@ type AgentHandler struct {
 	// readTimeout bounds how long a connection may deliver nothing at all
 	// before it is treated as dead. Zero disables the deadline.
 	readTimeout time.Duration
+
+	// devices are the machines with a key of their own. Without them (in tests) there is
+	// only the shared secret.
+	devices *devices.Registry
+	// keyAttempts limits the connections that don't prove who they are.
+	keyAttempts  *ratelimit.Limiter
+	helloTimeout time.Duration
+
+	// OnAllowed is called when a connected machine may be sent every command from now on.
+	OnAllowed func(clientID string)
+
+	// OnRestricted is called when a machine may no longer be sent the commands it could be
+	// sent before, connected or not.
+	OnRestricted func(clientID string)
 
 	// OnConnect is called after an agent successfully connects and authenticates.
 	// Receives the client ID. Used to broadcast client_list to dashboards.
@@ -52,6 +69,9 @@ func NewAgentHandler(store *state.Store, log *logging.Logger, authToken string, 
 		log:       log,
 		authToken: authToken,
 		maxSkew:   maxSkew,
+
+		keyAttempts:  ratelimit.New(time.Minute, keyAttemptsPerAddress, keyAttemptsOverall, time.Now),
+		helloTimeout: helloTimeout,
 	}
 }
 
@@ -64,8 +84,13 @@ func (h *AgentHandler) SetReadTimeout(d time.Duration) { h.readTimeout = d }
 
 // ServeHTTP upgrades the HTTP connection to WebSocket for agents.
 func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Parse and validate HMAC auth from query params
 	q := r.URL.Query()
+	if q.Get("auth") == "key" {
+		h.serveKey(w, r)
+		return
+	}
+
+	// Parse and validate HMAC auth from query params
 	handshake, err := auth.ParseHandshakeParams(
 		q.Get("clientId"),
 		q.Get("ts"),
@@ -92,6 +117,12 @@ func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientID := handshake.ClientID
+	if err := h.admitSharedSecret(clientID, func() {}); err != nil {
+		h.log.Warn("agent auth: shared secret refused", "clientId", clientID, "error", err, "remote", r.RemoteAddr)
+		h.auditAgentAuthFailure(r, clientID, "shared secret not accepted")
+		http.Error(w, "authentication failed", http.StatusUnauthorized)
+		return
+	}
 
 	// Upgrade to WebSocket
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -108,6 +139,28 @@ func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Otherwise the first large frame trips "read limited" and drops the agent.
 	conn.SetReadLimit(1 << 20)
 
+	// Generate session nonce and derive session key
+	nonce, err := cmdsig.GenerateSessionNonce()
+	if err != nil {
+		h.log.Error("generate session nonce failed", "clientId", clientID, "error", err)
+		conn.Close(websocket.StatusInternalError, "internal error")
+		return
+	}
+	entry := &state.ClientEntry{
+		ClientID:     clientID,
+		Conn:         conn,
+		Access:       state.Access{SharedSecret: true},
+		SessionNonce: nonce,
+		Signer:       cmdsig.NewSigner(cmdsig.DeriveSessionKey(h.authToken, nonce)),
+	}
+
+	// The name may have got a key, or the switch been turned off, since the check above.
+	if err := h.admitSharedSecret(clientID, func() { h.add(entry) }); err != nil {
+		h.log.Warn("agent auth: shared secret refused", "clientId", clientID, "error", err)
+		conn.Close(statusAuthFailed, authFailed)
+		return
+	}
+
 	h.log.Info("agent connected", "clientId", clientID, "remote", r.RemoteAddr)
 	if h.audit != nil {
 		h.audit.EmitAccess(audit.Event{
@@ -117,34 +170,6 @@ func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ClientID: clientID,
 			Remote:   audit.RemoteIP(r),
 		})
-	}
-
-	// Generate session nonce and derive session key
-	nonce, err := cmdsig.GenerateSessionNonce()
-	if err != nil {
-		h.log.Error("generate session nonce failed", "clientId", clientID, "error", err)
-		conn.Close(websocket.StatusInternalError, "internal error")
-		return
-	}
-
-	sessionKey := cmdsig.DeriveSessionKey(h.authToken, nonce)
-	signer := cmdsig.NewSigner(sessionKey)
-
-	// Register client in state. A reconnect while the previous socket is still
-	// open (the usual case after a power-cut, which never closes the old TCP
-	// connection) supersedes it; close it here so its handler unwinds instead
-	// of sitting in Read until the kernel gives up on a connection that is
-	// already replaced.
-	if superseded := h.store.AddClient(clientID, conn); superseded != nil {
-		h.log.Warn("agent reconnected over a still-open socket; retiring the old one", "clientId", clientID)
-		superseded.Close(websocket.StatusGoingAway, "superseded by a newer connection")
-	}
-	entry := h.store.GetClient(clientID)
-	if entry != nil {
-		entry.Mu.Lock()
-		entry.SessionNonce = nonce
-		entry.Signer = signer
-		entry.Mu.Unlock()
 	}
 
 	// Send hello_ack with session nonce
@@ -162,12 +187,36 @@ func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.serve(r, entry)
+}
+
+// add makes a connection the one of its machine.
+//
+// A reconnect while the previous socket is still open (the usual case after a power-cut,
+// which never closes the old TCP connection) supersedes it; close it here so its handler
+// unwinds instead of sitting in Read until the kernel gives up on a connection that is
+// already replaced. In the background, because it waits for an answer.
+func (h *AgentHandler) add(entry *state.ClientEntry) {
+	if superseded := h.store.Add(entry); superseded != nil {
+		h.log.Warn("agent reconnected over a still-open socket; retiring the old one", "clientId", entry.ClientID)
+		go superseded.Close(websocket.StatusGoingAway, "superseded by a newer connection")
+	}
+}
+
+// serve reads from a machine's connection until it ends.
+func (h *AgentHandler) serve(r *http.Request, entry *state.ClientEntry) {
+	clientID, conn := entry.ClientID, entry.Conn
 	if h.OnConnect != nil {
 		h.OnConnect(clientID)
 	}
 
 	// Start read loop
-	h.readLoop(r.Context(), clientID, conn)
+	h.readLoop(r, entry, h.offerIdentity(entry))
+	if h.devices != nil {
+		if err := h.devices.Seen(clientID); err != nil {
+			h.log.Error("device not updated", "clientId", clientID, "error", err)
+		}
+	}
 
 	// Cleanup on disconnect, scoped to this socket. If the agent reconnected
 	// while this handler was still parked in Read, the entry now belongs to the
@@ -185,7 +234,15 @@ func (h *AgentHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // readLoop reads messages from the agent WebSocket until the connection closes.
-func (h *AgentHandler) readLoop(ctx context.Context, clientID string, conn *websocket.Conn) {
+// offer is the nonce that this connection's machine can register a key with, if any.
+func (h *AgentHandler) readLoop(r *http.Request, entry *state.ClientEntry, offer string) {
+	ctx, clientID, conn := r.Context(), entry.ClientID, entry.Conn
+	dropped := 0
+	defer func() {
+		if dropped > 1 {
+			h.log.Warn("events dropped that this machine may not send", "clientId", clientID, "count", dropped)
+		}
+	}()
 	for {
 		readCtx, cancel := ctx, context.CancelFunc(nil)
 		// A half-open connection (agent powered off mid-session) delivers
@@ -225,6 +282,14 @@ func (h *AgentHandler) readLoop(ctx context.Context, clientID string, conn *webs
 			continue
 		}
 
+		entry.Mu.Lock()
+		access, closed := entry.Access, entry.Closed
+		entry.Mu.Unlock()
+		if closed {
+			// Whoever closed it is waiting for the peer's answer; nothing else counts.
+			continue
+		}
+
 		// Handle pong internally: update last-pong time and measure round-trip.
 		// The agent echoes our ping's `ts` (Unix ms), so RTT = now - echoed ts.
 		if msg.Event == "pong" {
@@ -233,16 +298,13 @@ func (h *AgentHandler) readLoop(ctx context.Context, clientID string, conn *webs
 				TS int64 `json:"ts"`
 			}
 			_ = json.Unmarshal(msg.Data, &pong)
-			entry := h.store.GetClient(clientID)
-			if entry != nil {
-				entry.Mu.Lock()
-				entry.LastPong = now
-				// Guard against clock skew / missing ts: only record sane RTTs.
-				if rtt := now.UnixMilli() - pong.TS; pong.TS > 0 && rtt >= 0 && rtt < 60_000 {
-					entry.RttMs = rtt
-				}
-				entry.Mu.Unlock()
+			entry.Mu.Lock()
+			entry.LastPong = now
+			// Guard against clock skew / missing ts: only record sane RTTs.
+			if rtt := now.UnixMilli() - pong.TS; pong.TS > 0 && rtt >= 0 && rtt < 60_000 {
+				entry.RttMs = rtt
 			}
+			entry.Mu.Unlock()
 			continue
 		}
 
@@ -255,6 +317,20 @@ func (h *AgentHandler) readLoop(ctx context.Context, clientID string, conn *webs
 				writeCtx, writeCancel := context.WithTimeout(context.Background(), WriteTimeout)
 				conn.Write(writeCtx, websocket.MessageText, pongMsg)
 				writeCancel()
+			}
+			continue
+		}
+
+		if msg.Event == "identity_register" && offer != "" {
+			h.migrate(r, entry, offer, msg.Data)
+			offer = ""
+			continue
+		}
+		if !maySend(access, msg.Event) {
+			// Said once, and counted: the machine decides how many there are.
+			if dropped++; dropped == 1 {
+				h.log.Warn("event dropped that this machine may not send",
+					"clientId", clientID, "event", fmt.Sprintf("%.64q", msg.Event), "state", access.State, "scope", access.Scope)
 			}
 			continue
 		}
@@ -272,6 +348,13 @@ func (h *AgentHandler) readLoop(ctx context.Context, clientID string, conn *webs
 				json.Unmarshal(msg.Data, &stats)
 			}
 			if stats != nil {
+				if limited(access) {
+					// An offer to connect to it directly is one to send it commands.
+					delete(stats, "direct")
+				}
+				if !access.SharedSecret {
+					h.noteSharedSecret(entry, stats)
+				}
 				metadataChanged := h.store.UpdateStats(clientID, stats)
 				if metadataChanged && h.OnMetadataChanged != nil {
 					h.OnMetadataChanged(clientID)
@@ -368,11 +451,23 @@ func sendSignedCommand(store *state.Store, clientID string, event string, payloa
 		log.Warn("send command: client not found", "clientId", clientID, "event", event)
 		return false
 	}
+	return sendTo(entry, event, payload, log)
+}
 
+// sendTo signs and writes a command. Every command to every machine passes through here, so
+// this is where it is refused if the machine's state or scope doesn't allow it.
+func sendTo(entry *state.ClientEntry, event string, payload any, log *logging.Logger) bool {
+	clientID := entry.ClientID
 	entry.Mu.Lock()
+	refusal := refusalOf(entry, event)
 	signer, ok := entry.Signer.(*cmdsig.Signer)
 	conn := entry.Conn
 	entry.Mu.Unlock()
+
+	if refusal != "" {
+		log.Warn("send command: refused", "clientId", clientID, "event", event, "reason", refusal)
+		return false
+	}
 
 	if !ok || signer == nil {
 		log.Error("send command: no signer for client", "clientId", clientID, "event", event)

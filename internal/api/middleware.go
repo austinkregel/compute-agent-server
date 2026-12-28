@@ -57,15 +57,15 @@ func JSONContentType(next http.Handler) http.Handler {
 }
 
 // LimitBody caps request body size (matching Node.js express.json limit: 1MB).
-// larger names the exact paths that have a limit of their own: a handler can't
+// own names the exact paths that have a limit of their own: a handler can't
 // raise the cap once the body is wrapped.
-func LimitBody(maxBytes int64, larger map[string]int64) func(http.Handler) http.Handler {
+func LimitBody(maxBytes int64, own map[string]int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Body != nil {
 				limit := maxBytes
-				if own, ok := larger[r.URL.Path]; ok {
-					limit = own
+				if its, ok := own[r.URL.Path]; ok {
+					limit = its
 				}
 				r.Body = http.MaxBytesReader(w, r.Body, limit)
 			}

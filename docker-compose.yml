@@ -6,8 +6,15 @@
 # Config:         copy server/server-example.json -> server/server-config.json
 #                 (gitignored) and fill it in before starting. Or remove its
 #                 mount below and set everything as environment variables: PORT,
-#                 AUTH_TOKEN, OIDC_ENABLED=true, OIDC_ISSUER, OIDC_CLIENT_ID,
+#                 OIDC_ENABLED=true, OIDC_ISSUER, OIDC_CLIENT_ID,
 #                 OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI and OIDC_BASE_URL.
+#                 AUTH_TOKEN is only for machines without a key of their own.
+# Machines:       docs/DEVICES.md. The database of registered machines and the
+#                 server's own key (server-identity.key) are on the data volume;
+#                 the server doesn't start without them, so back it up.
+# Reverse proxy:  set TRUSTED_PROXIES (trustedProxies) to its network, such as
+#                 172.18.0.0/16. Without it all requests through the proxy seem
+#                 to come from the proxy, in the audit log and to the limits.
 #
 # Traefik TLS integration (internal/traefikcert, internal/traefikroute) is
 # opt-in via server-config.json: set tlsDomain, traefikAcmePath
