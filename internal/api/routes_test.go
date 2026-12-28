@@ -536,6 +536,11 @@ func TestAdminMiddleware_NilDeniesAdminRoutes(t *testing.T) {
 		{"POST", "/api/server/restart", `{"clientId":"x"}`},
 		{"POST", "/api/server/shutdown", `{"clientId":"x"}`},
 		{"POST", "/api/client/x/keys/resync", ""},
+		{"GET", "/api/cron", ""},
+		{"PUT", "/api/cron", `{"crontab":"not a crontab"}`},
+		{"POST", "/api/cron/validate", `{"crontab":""}`},
+		{"GET", "/api/client/x/cron", ""},
+		{"PUT", "/api/client/x/cron", `{"crontab":""}`},
 	} {
 		if w := doRequest(t, r, tc.method, tc.path, tc.body); w.Code != http.StatusForbidden {
 			t.Errorf("%s %s = %d, want 403 when AdminMiddleware is nil", tc.method, tc.path, w.Code)
